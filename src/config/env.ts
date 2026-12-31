@@ -12,17 +12,37 @@ const postgresUrlSchema = z.string().refine((value) => {
   }
 }, "must be a valid postgres:// or postgresql:// URL");
 
+export function normalizeAppBaseUrl(raw: string): Result<string, "INVALID_BASE_URL"> {
+  try {
+    const parsed = new URL(raw);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      return err("INVALID_BASE_URL");
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return ok(`${parsed.origin}${cleanPath}`);
+  } catch {
+    return err("INVALID_BASE_URL");
+  }
+}
+
 const httpBaseUrlSchema = z
   .string()
-  .refine((value) => {
-    try {
-      const parsed = new URL(value);
-      return parsed.protocol === "http:" || parsed.protocol === "https:";
-    } catch {
-      return false;
+  .superRefine((value, ctx) => {
+    if (!normalizeAppBaseUrl(value).ok) {
+      ctx.addIssue({
+        code: "custom",
+        message: "must be a valid http:// or https:// base URL without query or fragment",
+      });
     }
-  }, "must be a valid http:// or https:// URL")
-  .transform((value) => value.replace(/\/+$/, ""));
+  })
+  .transform((value) => {
+    const normalized = normalizeAppBaseUrl(value);
+    return normalized.ok ? normalized.value : value;
+  });
 
 function createPortSchema(envName: string) {
   return z
@@ -49,6 +69,21 @@ const envSchema = z
     SMTP_PASS: z.string().min(1).optional(),
   })
   .superRefine((data, ctx) => {
+    const hasSecondarySmtpSetting =
+      data.SMTP_PORT !== undefined ||
+      data.SMTP_FROM !== undefined ||
+      data.SMTP_SECURE !== undefined ||
+      data.SMTP_USER !== undefined ||
+      data.SMTP_PASS !== undefined;
+
+    if (data.SMTP_HOST === undefined && hasSecondarySmtpSetting) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["SMTP_HOST"],
+        message: "SMTP_HOST must be set when other SMTP_* settings are provided",
+      });
+    }
+
     if ((data.SMTP_USER !== undefined) !== (data.SMTP_PASS !== undefined)) {
       ctx.addIssue({
         code: "custom",
@@ -105,8 +140,10 @@ export function parseEnv(
           secure: parsed.data.SMTP_SECURE ?? false,
           ...(parsed.data.SMTP_USER !== undefined && parsed.data.SMTP_PASS !== undefined
             ? {
-                user: parsed.data.SMTP_USER,
-                pass: parsed.data.SMTP_PASS,
+                auth: {
+                  user: parsed.data.SMTP_USER,
+                  pass: parsed.data.SMTP_PASS,
+                },
               }
             : {}),
         }

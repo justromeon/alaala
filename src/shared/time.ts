@@ -1,4 +1,4 @@
-import { createBrandedValidator, type Brand } from "./brand";
+import { createBrandedTransform, createBrandedValidator, type Brand } from "./brand";
 import { err, ok, type Result } from "./result";
 
 const PLAIN_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -18,6 +18,30 @@ export type LocalTimeError = "INVALID_FORMAT" | "INVALID_TIME";
 
 export type IanaTimezone = Brand<string, "IanaTimezone">;
 export type IanaTimezoneError = "INVALID_TIMEZONE";
+
+export type Seconds = Brand<number, "Seconds">;
+export type Milliseconds = Brand<number, "Milliseconds">;
+export type DurationError = "INVALID_DURATION";
+
+export const createSeconds = createBrandedValidator<number, "Seconds", DurationError>((input) => {
+  if (!Number.isFinite(input) || input < 0) {
+    return err("INVALID_DURATION");
+  }
+  return ok(input);
+});
+
+export const createMilliseconds = createBrandedValidator<number, "Milliseconds", DurationError>(
+  (input) => {
+    if (!Number.isFinite(input) || input < 0) {
+      return err("INVALID_DURATION");
+    }
+    return ok(input);
+  },
+);
+
+export const secondsToMilliseconds = createBrandedTransform<Seconds, number, "Milliseconds">(
+  (seconds) => seconds * 1000,
+);
 
 const CANONICAL_IANA_TIMEZONES: ReadonlyMap<string, string> = (() => {
   const map = new Map<string, string>();
@@ -128,6 +152,13 @@ export function utcTimestampFromEpochMs(epochMs: number): Result<UtcTimestamp, U
 
 export function toEpochMs(timestamp: UtcTimestamp): number {
   return Date.parse(timestamp);
+}
+
+export function addMilliseconds(
+  timestamp: UtcTimestamp,
+  duration: Milliseconds,
+): Result<UtcTimestamp, UtcTimestampError> {
+  return utcTimestampFromEpochMs(toEpochMs(timestamp) + duration);
 }
 
 export const createLocalTime = createBrandedValidator<string, "LocalTime", LocalTimeError>(

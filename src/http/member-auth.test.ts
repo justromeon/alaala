@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { EmailSender } from "../application/ports";
+import { err } from "../shared/result";
 import { createUtcTimestamp } from "../shared/time";
 import { createTestDatabase, type TestDatabase } from "../testing/db-harness";
 import {
@@ -664,6 +666,307 @@ describe("Member signup, sessions, verification, and profile", () => {
           "/api/auth/verify-email": { post: {} },
           "/api/auth/verify-email/resend": { post: {} },
           "/api/members/me": { get: {}, patch: {} },
+        },
+      });
+    });
+
+    it("returns 401 before body validation for unauthenticated PATCH with empty, malformed, or non-JSON bodies", async () => {
+      const { app } = buildHarness(testDb);
+
+      expect((await app.request("/api/members/me", { method: "PATCH" })).status).toBe(401);
+      expect(
+        (
+          await app.request("/api/members/me", {
+            method: "PATCH",
+            headers: { "content-type": "text/plain" },
+            body: "not json",
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await app.request("/api/members/me", {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: "{invalid",
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await app.request("/api/members/me", {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ displayName: 123 }),
+          })
+        ).status,
+      ).toBe(401);
+    });
+
+    it("rejects empty patches, unknown keys, malformed JSON, and timezone-only updates that violate minimum age", async () => {
+      const { app } = buildHarness(testDb, "2026-05-01T02:00:00.000Z");
+
+      // Malformed JSON returns structured 400 JSON.
+      const malformedRes = await app.request("/api/auth/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{bad",
+      });
+      expect(malformedRes.status).toBe(400);
+      expect(await malformedRes.json()).toMatchObject({
+        error: { code: "INVALID_JSON" },
+      });
+
+      // Member turns 13 today in Asia/Manila (2026-05-01), still 12 in America/Los_Angeles (2026-04-30).
+      const signupRes = await app.request("/api/auth/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          validSignupPayload({
+            birthdate: "2013-05-01",
+            timezone: "Asia/Manila",
+          }),
+        ),
+      });
+      expect(signupRes.status).toBe(201);
+      const sessionCookie = extractSessionCookie(signupRes);
+
+      const emptyPatchRes = await app.request("/api/members/me", {
+        method: "PATCH",
+        headers: { "content-type": "application/json", cookie: sessionCookie },
+        body: JSON.stringify({}),
+      });
+      expect(emptyPatchRes.status).toBe(400);
+
+      const unknownKeyRes = await app.request("/api/members/me", {
+        method: "PATCH",
+        headers: { "content-type": "application/json", cookie: sessionCookie },
+        body: JSON.stringify({ email: "other@example.com" }),
+      });
+      expect(unknownKeyRes.status).toBe(400);
+
+      const tzOnlyUnderAgeRes = await app.request("/api/members/me", {
+        method: "PATCH",
+        headers: { "content-type": "application/json", cookie: sessionCookie },
+        body: JSON.stringify({ timezone: "America/Los_Angeles" }),
+      });
+      expect(tzOnlyUnderAgeRes.status).toBe(400);
+      expect(await tzOnlyUnderAgeRes.json()).toEqual({
+        error: {
+          code: "VALIDATION_FAILED",
+          fields: [{ field: "birthdate", code: "UNDER_MINIMUM_AGE" }],
+        },
+      });
+    });
+  });
+
+  describe("Security, email link confirmation, and delivery edge cases", () => {
+    it("HTML-escapes displayName in verification emails and supports prefetcher-safe GET + POST /verify-email", async () => {
+      const { app, clock, emailSender } = buildHarness(testDb, "2026-05-01T09:00:00.000Z");
+
+      const signupRes = await app.request("/api/auth/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          validSignupPayload({
+            displayName: '<a href="https://evil.test">Click</a>',
+          }),
+        ),
+      });
+      expect(signupRes.status).toBe(201);
+      const sessionCookie = extractSessionCookie(signupRes);
+
+      const email = emailSender.sent[0];
+      if (email === undefined) {
+        throw new Error("Expected verification email");
+      }
+      expect(email.html).toContain("&lt;a href=&quot;https://evil.test&quot;&gt;Click&lt;/a&gt;");
+      expect(email.html).not.toContain('<a href="https://evil.test">');
+
+      const token = extractVerificationToken(email.text);
+
+      // GET /verify-email renders a confirmation form without mutating verification state.
+      const getPage = await app.request(`/verify-email?token=${encodeURIComponent(token)}`);
+      expect(getPage.status).toBe(200);
+      expect(getPage.headers.get("content-type")).toContain("text/html");
+      const getHtml = await getPage.text();
+      expect(getHtml).toContain('method="post"');
+      expect(getHtml).toContain('action="/verify-email"');
+
+      const meBeforePost = await app.request("/api/members/me", {
+        headers: { cookie: sessionCookie },
+      });
+      expect(await meBeforePost.json()).toMatchObject({
+        member: { emailVerification: { status: "unverified" } },
+      });
+
+      // Submitting POST /verify-email consumes the token and transitions Unverified -> Verified.
+      clock.set(mustTimestamp("2026-05-01T10:00:00.000Z"));
+      const formBody = new URLSearchParams({ token }).toString();
+      const postPage = await app.request("/verify-email", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: formBody,
+      });
+      expect(postPage.status).toBe(200);
+      const postHtml = await postPage.text();
+      expect(postHtml).toContain("Email verified");
+      expect(postHtml).not.toContain('<a href="https://evil.test">');
+
+      const meAfterPost = await app.request("/api/members/me", {
+        headers: { cookie: sessionCookie },
+      });
+      expect(await meAfterPost.json()).toMatchObject({
+        member: {
+          emailVerification: {
+            status: "verified",
+            verifiedAt: "2026-05-01T10:00:00.000Z",
+          },
+        },
+      });
+    });
+
+    it("keeps earlier unused tokens untouched when returning ALREADY_VERIFIED", async () => {
+      const { app, emailSender } = buildHarness(testDb, "2026-05-01T09:00:00.000Z");
+
+      const signupRes = await app.request("/api/auth/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(validSignupPayload()),
+      });
+      const sessionCookie = extractSessionCookie(signupRes);
+
+      await app.request("/api/auth/verify-email/resend", {
+        method: "POST",
+        headers: { cookie: sessionCookie },
+      });
+
+      const firstEmail = emailSender.sent[0];
+      const secondEmail = emailSender.sent[1];
+      if (firstEmail === undefined || secondEmail === undefined) {
+        throw new Error("Expected two verification emails");
+      }
+      const firstToken = extractVerificationToken(firstEmail.text);
+      const secondToken = extractVerificationToken(secondEmail.text);
+
+      // Verify using the second token.
+      const verifySecond = await app.request("/api/auth/verify-email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: secondToken }),
+      });
+      expect(verifySecond.status).toBe(200);
+
+      // Submitting the earlier unused token returns ALREADY_VERIFIED repeatedly without mutating used_at.
+      const firstAttempt = await app.request("/api/auth/verify-email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: firstToken }),
+      });
+      expect(firstAttempt.status).toBe(409);
+      expect(await firstAttempt.json()).toMatchObject({ error: { code: "ALREADY_VERIFIED" } });
+
+      const secondAttempt = await app.request("/api/auth/verify-email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: firstToken }),
+      });
+      expect(secondAttempt.status).toBe(409);
+      expect(await secondAttempt.json()).toMatchObject({ error: { code: "ALREADY_VERIFIED" } });
+    });
+
+    it("revokes superseded session on re-login, rejects oversized login passwords, and sets Secure for uppercase HTTPS appBaseUrl", async () => {
+      const clock = createFakeClock(mustTimestamp("2026-05-01T09:00:00.000Z"));
+      const app = createApp({
+        db: testDb.client,
+        clock,
+        emailSender: createFakeEmailSender(),
+        imageStore: createInMemoryImageStore(),
+        appBaseUrl: "HTTPS://ALAALA.TEST/",
+      });
+
+      const signupRes = await app.request("/api/auth/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(validSignupPayload()),
+      });
+      expect(signupRes.headers.get("set-cookie")).toContain("Secure");
+      const firstCookie = extractSessionCookie(signupRes);
+
+      const oversizedLogin = await app.request("/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "alice@example.com",
+          password: "x".repeat(500),
+        }),
+      });
+      expect(oversizedLogin.status).toBe(401);
+
+      const reloginRes = await app.request("/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: firstCookie,
+        },
+        body: JSON.stringify({
+          email: "alice@example.com",
+          password: "correct horse battery staple",
+        }),
+      });
+      expect(reloginRes.status).toBe(200);
+      const secondCookie = extractSessionCookie(reloginRes);
+
+      // Superseded session was revoked; new session works.
+      expect(
+        (await app.request("/api/members/me", { headers: { cookie: firstCookie } })).status,
+      ).toBe(401);
+      expect(
+        (await app.request("/api/members/me", { headers: { cookie: secondCookie } })).status,
+      ).toBe(200);
+    });
+
+    it("handles email delivery failure cleanly on signup and hides raw SMTP diagnostics on resend 502", async () => {
+      const failingSender: EmailSender = {
+        send() {
+          return Promise.resolve(
+            err({
+              kind: "EMAIL_DELIVERY_FAILED",
+              message: "connect ECONNREFUSED 10.0.0.5:1025",
+            }),
+          );
+        },
+      };
+
+      const app = createApp({
+        db: testDb.client,
+        clock: createFakeClock(mustTimestamp("2026-05-01T09:00:00.000Z")),
+        emailSender: failingSender,
+        imageStore: createInMemoryImageStore(),
+        appBaseUrl: "https://alaala.test",
+      });
+
+      const signupRes = await app.request("/api/auth/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(validSignupPayload()),
+      });
+      expect(signupRes.status).toBe(201);
+      expect(await signupRes.json()).toMatchObject({
+        verificationEmailSent: false,
+      });
+      const sessionCookie = extractSessionCookie(signupRes);
+
+      const resendRes = await app.request("/api/auth/verify-email/resend", {
+        method: "POST",
+        headers: { cookie: sessionCookie },
+      });
+      expect(resendRes.status).toBe(502);
+      const resendBody = await resendRes.json();
+      expect(resendBody).toEqual({
+        error: {
+          code: "EMAIL_DELIVERY_FAILED",
+          message: "Failed to send verification email. Please try again later.",
         },
       });
     });

@@ -1,8 +1,9 @@
 import { createRoute, z, type OpenAPIHono } from "@hono/zod-openapi";
-import type { Context } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { SESSION_TTL_SECONDS, type MemberAuthService } from "../application/member-auth";
 import type { Member } from "../domain/member";
+import { escapeHtml } from "../shared/html";
 
 export const SESSION_COOKIE_NAME = "alaala_session";
 
@@ -108,13 +109,14 @@ const updateProfileRequestSchema = z
     birthdate: z.string().optional(),
     timezone: z.string().optional(),
   })
+  .strict()
   .openapi("UpdateProfileRequest");
 
 const signupRoute = createRoute({
   method: "post",
   path: "/api/auth/signup",
   tags: ["Auth"],
-  summary: "Register a new Member account and dispatch a verification email",
+  summary: "Register a new Member and dispatch a verification email",
   request: {
     body: {
       required: true,
@@ -174,6 +176,14 @@ const loginRoute = createRoute({
       content: {
         "application/json": {
           schema: memberEnvelopeSchema,
+        },
+      },
+    },
+    400: {
+      description: "Invalid login request payload",
+      content: {
+        "application/json": {
+          schema: validationErrorResponseSchema,
         },
       },
     },
@@ -358,15 +368,20 @@ const resendVerificationRoute = createRoute({
 });
 
 export function serializeMember(member: Member): z.infer<typeof memberResponseSchema> {
-  const emailVerification =
-    member.emailState.status === "verified"
-      ? {
-          status: "verified" as const,
-          verifiedAt: member.emailState.verifiedAt,
-        }
-      : {
-          status: "unverified" as const,
-        };
+  let emailVerification: z.infer<typeof emailVerificationSchema>;
+  switch (member.emailState.status) {
+    case "verified":
+      emailVerification = {
+        status: "verified" as const,
+        verifiedAt: member.emailState.verifiedAt,
+      };
+      break;
+    case "unverified":
+      emailVerification = {
+        status: "unverified" as const,
+      };
+      break;
+  }
 
   return {
     id: member.id,
@@ -381,25 +396,46 @@ export function serializeMember(member: Member): z.infer<typeof memberResponseSc
   };
 }
 
-function setSessionCookie(c: Context, token: string, cookieSecure: boolean): void {
-  setCookie(c, SESSION_COOKIE_NAME, token, {
+function baseSessionCookieOptions(cookieSecure: boolean) {
+  return {
     httpOnly: true,
-    sameSite: "Lax",
+    sameSite: "Lax" as const,
     path: "/",
     secure: cookieSecure,
+  };
+}
+
+function setSessionCookie(c: Context, token: string, cookieSecure: boolean): void {
+  setCookie(c, SESSION_COOKIE_NAME, token, {
+    ...baseSessionCookieOptions(cookieSecure),
     maxAge: SESSION_TTL_SECONDS,
   });
 }
 
-async function resolveAuthenticatedMember(
-  c: Context,
-  authService: MemberAuthService,
-): Promise<Member | undefined> {
-  const token = getCookie(c, SESSION_COOKIE_NAME);
-  if (token === undefined || token.length === 0) {
-    return undefined;
-  }
-  return authService.authenticateSession(token);
+function clearSessionCookie(c: Context, cookieSecure: boolean): void {
+  deleteCookie(c, SESSION_COOKIE_NAME, baseSessionCookieOptions(cookieSecure));
+}
+
+function apiErrorBody(code: string, message: string) {
+  return {
+    error: {
+      code,
+      message,
+    },
+  };
+}
+
+function validationErrorBody(fields: readonly { readonly field: string; readonly code: string }[]) {
+  return {
+    error: {
+      code: "VALIDATION_FAILED" as const,
+      fields: [...fields],
+    },
+  };
+}
+
+function renderHtmlPage(title: string, bodyContent: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>${escapeHtml(title)} — Alaala</title></head><body><main><h1>${escapeHtml(title)}</h1>${bodyContent}</main></body></html>`;
 }
 
 export function registerMemberAuthRoutes(
@@ -407,6 +443,34 @@ export function registerMemberAuthRoutes(
   authService: MemberAuthService,
   options: { readonly cookieSecure: boolean },
 ): void {
+  const authenticatedMembers = new WeakMap<Request, Member>();
+
+  const requireAuthMiddleware: MiddlewareHandler = async (c, next) => {
+    const token = getCookie(c, SESSION_COOKIE_NAME);
+    if (token === undefined || token.length === 0) {
+      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
+    }
+
+    const member = await authService.authenticateSession(token);
+    if (member === undefined) {
+      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
+    }
+
+    authenticatedMembers.set(c.req.raw, member);
+    await next();
+    return undefined;
+  };
+
+  app.use("/api/members/*", requireAuthMiddleware);
+  app.use("/api/auth/verify-email/resend", requireAuthMiddleware);
+
+  async function revokeSupersededSession(c: Context): Promise<void> {
+    const existingToken = getCookie(c, SESSION_COOKIE_NAME);
+    if (existingToken !== undefined && existingToken.length > 0) {
+      await authService.logout(existingToken);
+    }
+  }
+
   app.openapi(signupRoute, async (c) => {
     const body = c.req.valid("json");
     const result = await authService.signup(body);
@@ -414,38 +478,24 @@ export function registerMemberAuthRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "VALIDATION_FAILED":
-          return c.json(
-            {
-              error: {
-                code: "VALIDATION_FAILED" as const,
-                fields: [...result.error.fields],
-              },
-            },
-            400,
-          );
+          return c.json(validationErrorBody(result.error.fields), 400);
         case "EMAIL_ALREADY_EXISTS":
           return c.json(
-            {
-              error: {
-                code: "EMAIL_ALREADY_EXISTS",
-                message: "A Member with that email address already exists.",
-              },
-            },
+            apiErrorBody(
+              "EMAIL_ALREADY_EXISTS",
+              "A Member with that email address already exists.",
+            ),
             409,
           );
         case "HANDLE_ALREADY_EXISTS":
           return c.json(
-            {
-              error: {
-                code: "HANDLE_ALREADY_EXISTS",
-                message: "That handle is already taken.",
-              },
-            },
+            apiErrorBody("HANDLE_ALREADY_EXISTS", "That handle is already taken."),
             409,
           );
       }
     }
 
+    await revokeSupersededSession(c);
     setSessionCookie(c, result.value.sessionToken, options.cookieSecure);
 
     return c.json(
@@ -462,17 +512,10 @@ export function registerMemberAuthRoutes(
     const result = await authService.login(body);
 
     if (!result.ok) {
-      return c.json(
-        {
-          error: {
-            code: "INVALID_CREDENTIALS",
-            message: "Invalid email address or password.",
-          },
-        },
-        401,
-      );
+      return c.json(apiErrorBody("INVALID_CREDENTIALS", "Invalid email address or password."), 401);
     }
 
+    await revokeSupersededSession(c);
     setSessionCookie(c, result.value.sessionToken, options.cookieSecure);
 
     return c.json(
@@ -489,28 +532,15 @@ export function registerMemberAuthRoutes(
       await authService.logout(token);
     }
 
-    deleteCookie(c, SESSION_COOKIE_NAME, {
-      httpOnly: true,
-      sameSite: "Lax",
-      path: "/",
-      secure: options.cookieSecure,
-    });
+    clearSessionCookie(c, options.cookieSecure);
 
     return c.json({ loggedOut: true as const }, 200);
   });
 
-  app.openapi(getMeRoute, async (c) => {
-    const member = await resolveAuthenticatedMember(c, authService);
+  app.openapi(getMeRoute, (c) => {
+    const member = authenticatedMembers.get(c.req.raw);
     if (member === undefined) {
-      return c.json(
-        {
-          error: {
-            code: "UNAUTHENTICATED",
-            message: "Authentication is required.",
-          },
-        },
-        401,
-      );
+      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
 
     return c.json(
@@ -528,43 +558,17 @@ export function registerMemberAuthRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "INVALID_TOKEN":
-          return c.json(
-            {
-              error: {
-                code: "INVALID_TOKEN",
-                message: "Verification token is invalid.",
-              },
-            },
-            400,
-          );
+          return c.json(apiErrorBody("INVALID_TOKEN", "Verification token is invalid."), 400);
         case "TOKEN_EXPIRED":
-          return c.json(
-            {
-              error: {
-                code: "TOKEN_EXPIRED",
-                message: "Verification token has expired.",
-              },
-            },
-            400,
-          );
+          return c.json(apiErrorBody("TOKEN_EXPIRED", "Verification token has expired."), 400);
         case "TOKEN_ALREADY_USED":
           return c.json(
-            {
-              error: {
-                code: "TOKEN_ALREADY_USED",
-                message: "Verification token has already been used.",
-              },
-            },
+            apiErrorBody("TOKEN_ALREADY_USED", "Verification token has already been used."),
             409,
           );
         case "ALREADY_VERIFIED":
           return c.json(
-            {
-              error: {
-                code: "ALREADY_VERIFIED",
-                message: "Member email address is already verified.",
-              },
-            },
+            apiErrorBody("ALREADY_VERIFIED", "Member email address is already verified."),
             409,
           );
       }
@@ -579,17 +583,9 @@ export function registerMemberAuthRoutes(
   });
 
   app.openapi(resendVerificationRoute, async (c) => {
-    const member = await resolveAuthenticatedMember(c, authService);
+    const member = authenticatedMembers.get(c.req.raw);
     if (member === undefined) {
-      return c.json(
-        {
-          error: {
-            code: "UNAUTHENTICATED",
-            message: "Authentication is required.",
-          },
-        },
-        401,
-      );
+      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
 
     const result = await authService.resendVerificationEmail(member);
@@ -597,22 +593,15 @@ export function registerMemberAuthRoutes(
       switch (result.error.kind) {
         case "ALREADY_VERIFIED":
           return c.json(
-            {
-              error: {
-                code: "ALREADY_VERIFIED",
-                message: "Member email address is already verified.",
-              },
-            },
+            apiErrorBody("ALREADY_VERIFIED", "Member email address is already verified."),
             409,
           );
         case "EMAIL_DELIVERY_FAILED":
           return c.json(
-            {
-              error: {
-                code: "EMAIL_DELIVERY_FAILED",
-                message: result.error.message,
-              },
-            },
+            apiErrorBody(
+              "EMAIL_DELIVERY_FAILED",
+              "Failed to send verification email. Please try again later.",
+            ),
             502,
           );
       }
@@ -622,37 +611,100 @@ export function registerMemberAuthRoutes(
   });
 
   app.openapi(patchMeRoute, async (c) => {
-    const member = await resolveAuthenticatedMember(c, authService);
+    const member = authenticatedMembers.get(c.req.raw);
     if (member === undefined) {
-      return c.json(
-        {
-          error: {
-            code: "UNAUTHENTICATED",
-            message: "Authentication is required.",
-          },
-        },
-        401,
-      );
+      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
 
     const body = c.req.valid("json");
     const result = await authService.updateProfile(member, body);
     if (!result.ok) {
-      return c.json(
-        {
-          error: {
-            code: "VALIDATION_FAILED" as const,
-            fields: [...result.error.fields],
-          },
-        },
-        400,
-      );
+      switch (result.error.kind) {
+        case "VALIDATION_FAILED":
+          return c.json(validationErrorBody(result.error.fields), 400);
+        case "MEMBER_NOT_FOUND":
+          return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
+      }
     }
 
     return c.json(
       {
         member: serializeMember(result.value),
       },
+      200,
+    );
+  });
+
+  // Prefetcher-safe email verification link routes (ADR-0003: GET renders without mutating, POST consumes token).
+  app.get("/verify-email", (c) => {
+    const token = c.req.query("token")?.trim() ?? "";
+    if (token.length === 0) {
+      return c.html(
+        renderHtmlPage(
+          "Invalid verification link",
+          "<p>This verification link is missing its token. Request a new verification email and try again.</p>",
+        ),
+        400,
+      );
+    }
+
+    const escapedToken = escapeHtml(token);
+    return c.html(
+      renderHtmlPage(
+        "Verify your email address",
+        `<p>Confirm your email address to enable Occasion Reminders on Alaala.</p><form method="post" action="/verify-email"><input type="hidden" name="token" value="${escapedToken}" /><button type="submit">Confirm email address</button></form>`,
+      ),
+      200,
+    );
+  });
+
+  app.post("/verify-email", async (c) => {
+    const formBody = await c.req.parseBody();
+    const rawToken = typeof formBody["token"] === "string" ? formBody["token"] : "";
+    const result = await authService.verifyEmailByToken(rawToken);
+
+    if (!result.ok) {
+      switch (result.error.kind) {
+        case "INVALID_TOKEN":
+          return c.html(
+            renderHtmlPage(
+              "Invalid verification link",
+              "<p>This verification link is invalid. Request a new verification email and try again.</p>",
+            ),
+            400,
+          );
+        case "TOKEN_EXPIRED":
+          return c.html(
+            renderHtmlPage(
+              "Verification link expired",
+              "<p>This verification link has expired. Sign in and request a fresh verification email.</p>",
+            ),
+            400,
+          );
+        case "TOKEN_ALREADY_USED":
+          return c.html(
+            renderHtmlPage(
+              "Verification link already used",
+              "<p>This verification link has already been used.</p>",
+            ),
+            409,
+          );
+        case "ALREADY_VERIFIED":
+          return c.html(
+            renderHtmlPage(
+              "Email already verified",
+              "<p>Your email address is already verified.</p>",
+            ),
+            409,
+          );
+      }
+    }
+
+    return c.html(
+      renderHtmlPage(
+        "Email verified",
+        `<p>Thanks, ${escapeHtml(result.value.displayName)}. Your email address is now verified.</p>`,
+      ),
       200,
     );
   });

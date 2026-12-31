@@ -18,6 +18,7 @@ import {
   generateMemberId,
   markMemberEmailVerified,
   MINIMUM_MEMBER_AGE_YEARS,
+  rehydrateBirthdate,
   updateMemberProfile,
   verifyEmail,
   type Birthdate,
@@ -285,6 +286,12 @@ describe("Birthdate", () => {
         }
       }),
     );
+  });
+
+  it("rehydrates persisted valid calendar dates without clock checks and rejects invalid dates", () => {
+    expect(rehydrateBirthdate("2024-02-29")).toEqual({ ok: true, value: "2024-02-29" });
+    expect(rehydrateBirthdate("2025-02-29")).toEqual({ ok: false, error: "INVALID_CALENDAR_DATE" });
+    expect(rehydrateBirthdate("bad")).toEqual({ ok: false, error: "INVALID_FORMAT" });
   });
 
   it("keeps Birthdate nominally distinct from PlainDate and raw string", () => {

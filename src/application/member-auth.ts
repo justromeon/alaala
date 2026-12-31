@@ -12,8 +12,8 @@ import {
   createVerifiedEmail,
   generateMemberId,
   markMemberEmailVerified,
+  MAX_PASSWORD_LENGTH,
   rehydrateBirthdate,
-  updateMemberProfile,
   type Birthdate,
   type BirthdateError,
   type DisplayName,
@@ -22,32 +22,50 @@ import {
   type EmailAddressError,
   type HandleError,
   type Member,
-  type MemberProfilePatch,
   type PlainPasswordError,
 } from "../domain/member";
 import type { DatabaseClient } from "../infrastructure/db/client";
 import { emailVerificationTokens, members, sessions } from "../infrastructure/db/schema";
 import {
+  equalizePasswordTiming,
   hashPassword,
   verifyPassword,
-  verifyPasswordAgainstDummy,
 } from "../infrastructure/security/password";
-import { generateOpaqueToken, hashOpaqueToken } from "../infrastructure/security/tokens";
+import {
+  generateOpaqueToken,
+  hashOpaqueToken,
+  type OpaqueToken,
+} from "../infrastructure/security/tokens";
+import { escapeHtml } from "../shared/html";
+import { fromArray, type NonEmptyArray } from "../shared/non-empty";
 import { err, ok, type Result } from "../shared/result";
 import {
+  addMilliseconds,
   createIanaTimezone,
+  createSeconds,
+  secondsToMilliseconds,
   toEpochMs,
   toPlainDateInTimezone,
   utcTimestampFromEpochMs,
   type IanaTimezone,
   type IanaTimezoneError,
+  type Milliseconds,
+  type Seconds,
   type UtcTimestamp,
 } from "../shared/time";
 import type { Clock, EmailSender } from "./ports";
 
-export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
-const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
-const VERIFICATION_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+function mustSeconds(value: number): Seconds {
+  const parsed = createSeconds(value);
+  if (!parsed.ok) {
+    throw new Error(`Invalid duration seconds constant: ${String(value)}`);
+  }
+  return parsed.value;
+}
+
+export const SESSION_TTL_SECONDS = mustSeconds(30 * 24 * 60 * 60);
+const SESSION_TTL_MS = secondsToMilliseconds(SESSION_TTL_SECONDS);
+const VERIFICATION_TOKEN_TTL_MS = secondsToMilliseconds(mustSeconds(24 * 60 * 60));
 
 const UTC_TIMEZONE: IanaTimezone = (() => {
   const result = createIanaTimezone("UTC");
@@ -76,13 +94,12 @@ export type SignupInput = {
 
 export type SignupOutput = {
   readonly member: Member;
-  readonly sessionToken: string;
-  readonly sessionExpiresAt: UtcTimestamp;
+  readonly sessionToken: OpaqueToken;
   readonly verificationEmailSent: boolean;
 };
 
 export type SignupError =
-  | { readonly kind: "VALIDATION_FAILED"; readonly fields: readonly FieldValidationError[] }
+  | { readonly kind: "VALIDATION_FAILED"; readonly fields: NonEmptyArray<FieldValidationError> }
   | { readonly kind: "EMAIL_ALREADY_EXISTS" }
   | { readonly kind: "HANDLE_ALREADY_EXISTS" };
 
@@ -93,8 +110,7 @@ export type LoginInput = {
 
 export type LoginOutput = {
   readonly member: Member;
-  readonly sessionToken: string;
-  readonly sessionExpiresAt: UtcTimestamp;
+  readonly sessionToken: OpaqueToken;
 };
 
 export type LoginError = { readonly kind: "INVALID_CREDENTIALS" };
@@ -110,6 +126,7 @@ export type ResendVerificationError =
   | { readonly kind: "EMAIL_DELIVERY_FAILED"; readonly message: string };
 
 export type ProfileFieldValidationError =
+  | { readonly field: "body"; readonly code: "EMPTY_UPDATE" }
   | { readonly field: "displayName"; readonly code: DisplayNameError }
   | { readonly field: "timezone"; readonly code: IanaTimezoneError }
   | { readonly field: "birthdate"; readonly code: BirthdateError };
@@ -120,10 +137,12 @@ export type UpdateProfileInput = {
   readonly timezone?: string | undefined;
 };
 
-export type UpdateProfileError = {
-  readonly kind: "VALIDATION_FAILED";
-  readonly fields: readonly ProfileFieldValidationError[];
-};
+export type UpdateProfileError =
+  | {
+      readonly kind: "VALIDATION_FAILED";
+      readonly fields: NonEmptyArray<ProfileFieldValidationError>;
+    }
+  | { readonly kind: "MEMBER_NOT_FOUND" };
 
 export type MemberAuthDeps = {
   readonly db: DatabaseClient;
@@ -149,10 +168,16 @@ export type MemberAuthService = {
 
 type MemberRow = typeof members.$inferSelect;
 
-function addDurationMs(base: UtcTimestamp, deltaMs: number): UtcTimestamp {
-  const next = utcTimestampFromEpochMs(toEpochMs(base) + deltaMs);
+class TokenAlreadyUsedRollbackError extends Error {
+  constructor() {
+    super("Verification token already consumed");
+  }
+}
+
+function addDurationOrThrow(base: UtcTimestamp, duration: Milliseconds): UtcTimestamp {
+  const next = addMilliseconds(base, duration);
   if (!next.ok) {
-    throw new Error(`Timestamp overflow adding ${String(deltaMs)}ms to ${base}`);
+    throw new Error(`Timestamp overflow adding ${String(duration)}ms to ${base}`);
   }
   return next.value;
 }
@@ -223,21 +248,24 @@ function extractPgUniqueConstraint(error: unknown): string | undefined {
 
 function buildVerificationEmail(
   to: EmailAddress,
-  displayName: string,
+  displayName: DisplayName,
   appBaseUrl: string,
-  rawToken: string,
+  rawToken: OpaqueToken,
 ) {
   const verificationUrl = `${appBaseUrl}/verify-email?token=${encodeURIComponent(rawToken)}`;
+  const safeDisplayName = escapeHtml(displayName);
+  const safeVerificationUrl = escapeHtml(verificationUrl);
+
   return {
     to,
     subject: "Verify your Alaala email address",
     text: `Hi ${displayName},\n\nConfirm your email address to enable Occasion Reminders on Alaala:\n${verificationUrl}\n\nThis link expires in 24 hours.`,
-    html: `<p>Hi ${displayName},</p><p>Confirm your email address to enable Occasion Reminders on Alaala:</p><p><a href="${verificationUrl}">Verify your email address</a></p><p>This link expires in 24 hours.</p>`,
+    html: `<p>Hi ${safeDisplayName},</p><p>Confirm your email address to enable Occasion Reminders on Alaala:</p><p><a href="${safeVerificationUrl}">Verify your email address</a></p><p>This link expires in 24 hours.</p>`,
   };
 }
 
 export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService {
-  const normalizedBaseUrl = deps.appBaseUrl.replace(/\/+$/, "");
+  const appBaseUrl = deps.appBaseUrl;
 
   return {
     async signup(input: SignupInput): Promise<Result<SignupOutput, SignupError>> {
@@ -276,7 +304,9 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
         fieldErrors.push({ field: "birthdate", code: birthdateResult.error });
       }
 
+      const nonEmptyErrors = fromArray(fieldErrors);
       if (
+        nonEmptyErrors !== undefined ||
         !emailResult.ok ||
         !passwordResult.ok ||
         !handleResult.ok ||
@@ -284,18 +314,22 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
         !timezoneResult.ok ||
         !birthdateResult.ok
       ) {
+        if (nonEmptyErrors === undefined) {
+          throw new Error("Validation failed without recording a field error");
+        }
         return err({
           kind: "VALIDATION_FAILED",
-          fields: fieldErrors,
+          fields: nonEmptyErrors,
         });
       }
 
       const passwordHash = await hashPassword(passwordResult.value);
       const memberId = generateMemberId();
       const sessionToken = generateOpaqueToken();
-      const sessionExpiresAt = addDurationMs(now, SESSION_TTL_MS);
+      const sessionExpiresAt = addDurationOrThrow(now, SESSION_TTL_MS);
       const verificationToken = generateOpaqueToken();
-      const verificationExpiresAt = addDurationMs(now, VERIFICATION_TOKEN_TTL_MS);
+      const verificationTokenId = randomUUID();
+      const verificationExpiresAt = addDurationOrThrow(now, VERIFICATION_TOKEN_TTL_MS);
 
       const nowDate = new Date(toEpochMs(now));
       const sessionExpiresDate = new Date(toEpochMs(sessionExpiresAt));
@@ -326,7 +360,7 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
           });
 
           await tx.insert(emailVerificationTokens).values({
-            id: randomUUID(),
+            id: verificationTokenId,
             memberId,
             tokenHash: hashOpaqueToken(verificationToken),
             expiresAt: verificationExpiresDate,
@@ -349,10 +383,16 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
         buildVerificationEmail(
           emailResult.value,
           displayNameResult.value,
-          normalizedBaseUrl,
+          appBaseUrl,
           verificationToken,
         ),
       );
+
+      if (!emailDelivery.ok) {
+        await deps.db.db
+          .delete(emailVerificationTokens)
+          .where(eq(emailVerificationTokens.id, verificationTokenId));
+      }
 
       const member: Member = {
         id: memberId,
@@ -368,15 +408,18 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
       return ok({
         member,
         sessionToken,
-        sessionExpiresAt,
         verificationEmailSent: emailDelivery.ok,
       });
     },
 
     async login(input: LoginInput): Promise<Result<LoginOutput, LoginError>> {
       const emailResult = createEmailAddress(input.email);
-      if (!emailResult.ok) {
-        await verifyPasswordAgainstDummy(input.password);
+      if (
+        !emailResult.ok ||
+        input.password.length === 0 ||
+        input.password.length > MAX_PASSWORD_LENGTH
+      ) {
+        await equalizePasswordTiming();
         return err({ kind: "INVALID_CREDENTIALS" });
       }
 
@@ -388,7 +431,7 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
 
       const row = rows[0];
       if (row === undefined) {
-        await verifyPasswordAgainstDummy(input.password);
+        await equalizePasswordTiming();
         return err({ kind: "INVALID_CREDENTIALS" });
       }
 
@@ -404,7 +447,7 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
 
       const now = deps.clock.now();
       const sessionToken = generateOpaqueToken();
-      const sessionExpiresAt = addDurationMs(now, SESSION_TTL_MS);
+      const sessionExpiresAt = addDurationOrThrow(now, SESSION_TTL_MS);
 
       await deps.db.db.insert(sessions).values({
         id: randomUUID(),
@@ -418,7 +461,6 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
       return ok({
         member: hydrateMember(row),
         sessionToken,
-        sessionExpiresAt,
       });
     },
 
@@ -473,70 +515,78 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
       const nowDate = new Date(toEpochMs(now));
       const tokenHash = hashOpaqueToken(trimmedToken);
 
-      return deps.db.db.transaction(async (tx) => {
-        const tokenRows = await tx
-          .select()
-          .from(emailVerificationTokens)
-          .where(eq(emailVerificationTokens.tokenHash, tokenHash))
-          .limit(1);
+      try {
+        return await deps.db.db.transaction(async (tx) => {
+          const tokenRows = await tx
+            .select()
+            .from(emailVerificationTokens)
+            .where(eq(emailVerificationTokens.tokenHash, tokenHash))
+            .limit(1);
 
-        const tokenRow = tokenRows[0];
-        if (tokenRow === undefined) {
-          return err({ kind: "INVALID_TOKEN" });
-        }
+          const tokenRow = tokenRows[0];
+          if (tokenRow === undefined) {
+            return err({ kind: "INVALID_TOKEN" });
+          }
 
-        if (tokenRow.usedAt !== null) {
+          if (tokenRow.usedAt !== null) {
+            return err({ kind: "TOKEN_ALREADY_USED" });
+          }
+
+          if (tokenRow.expiresAt.getTime() <= nowDate.getTime()) {
+            return err({ kind: "TOKEN_EXPIRED" });
+          }
+
+          const memberRows = await tx
+            .select()
+            .from(members)
+            .where(eq(members.id, tokenRow.memberId))
+            .limit(1);
+
+          const memberRow = memberRows[0];
+          if (memberRow === undefined) {
+            return err({ kind: "INVALID_TOKEN" });
+          }
+
+          const member = hydrateMember(memberRow);
+          const verified = markMemberEmailVerified(member, now);
+          if (!verified.ok) {
+            return err({ kind: "ALREADY_VERIFIED" });
+          }
+
+          const updatedMembers = await tx
+            .update(members)
+            .set({ emailVerifiedAt: nowDate, updatedAt: nowDate })
+            .where(and(eq(members.id, member.id), isNull(members.emailVerifiedAt)))
+            .returning();
+
+          const updatedRow = updatedMembers[0];
+          if (updatedRow === undefined) {
+            return err({ kind: "ALREADY_VERIFIED" });
+          }
+
+          const consumed = await tx
+            .update(emailVerificationTokens)
+            .set({ usedAt: nowDate })
+            .where(
+              and(
+                eq(emailVerificationTokens.id, tokenRow.id),
+                isNull(emailVerificationTokens.usedAt),
+              ),
+            )
+            .returning({ id: emailVerificationTokens.id });
+
+          if (consumed.length === 0) {
+            throw new TokenAlreadyUsedRollbackError();
+          }
+
+          return ok(hydrateMember(updatedRow));
+        });
+      } catch (cause) {
+        if (cause instanceof TokenAlreadyUsedRollbackError) {
           return err({ kind: "TOKEN_ALREADY_USED" });
         }
-
-        if (tokenRow.expiresAt.getTime() <= nowDate.getTime()) {
-          return err({ kind: "TOKEN_EXPIRED" });
-        }
-
-        const consumed = await tx
-          .update(emailVerificationTokens)
-          .set({ usedAt: nowDate })
-          .where(
-            and(
-              eq(emailVerificationTokens.id, tokenRow.id),
-              isNull(emailVerificationTokens.usedAt),
-            ),
-          )
-          .returning({ id: emailVerificationTokens.id });
-
-        if (consumed.length === 0) {
-          return err({ kind: "TOKEN_ALREADY_USED" });
-        }
-
-        const memberRows = await tx
-          .select()
-          .from(members)
-          .where(eq(members.id, tokenRow.memberId))
-          .limit(1);
-
-        const memberRow = memberRows[0];
-        if (memberRow === undefined) {
-          return err({ kind: "INVALID_TOKEN" });
-        }
-
-        const member = hydrateMember(memberRow);
-        const verified = markMemberEmailVerified(member, now);
-        if (!verified.ok) {
-          return err({ kind: "ALREADY_VERIFIED" });
-        }
-
-        const updatedMembers = await tx
-          .update(members)
-          .set({ emailVerifiedAt: nowDate, updatedAt: nowDate })
-          .where(and(eq(members.id, member.id), isNull(members.emailVerifiedAt)))
-          .returning({ id: members.id });
-
-        if (updatedMembers.length === 0) {
-          return err({ kind: "ALREADY_VERIFIED" });
-        }
-
-        return ok(verified.value);
-      });
+        throw cause;
+      }
     },
 
     async resendVerificationEmail(member: Member): Promise<Result<void, ResendVerificationError>> {
@@ -547,22 +597,42 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
           const now = deps.clock.now();
           const verificationToken = generateOpaqueToken();
           const tokenId = randomUUID();
-          const expiresAt = addDurationMs(now, VERIFICATION_TOKEN_TTL_MS);
+          const expiresAt = addDurationOrThrow(now, VERIFICATION_TOKEN_TTL_MS);
 
-          await deps.db.db.insert(emailVerificationTokens).values({
-            id: tokenId,
-            memberId: member.id,
-            tokenHash: hashOpaqueToken(verificationToken),
-            expiresAt: new Date(toEpochMs(expiresAt)),
-            usedAt: null,
-            createdAt: new Date(toEpochMs(now)),
+          const issued = await deps.db.db.transaction(async (tx) => {
+            const currentRows = await tx
+              .select({ emailVerifiedAt: members.emailVerifiedAt })
+              .from(members)
+              .where(eq(members.id, member.id))
+              .for("update")
+              .limit(1);
+
+            const current = currentRows[0];
+            if (current?.emailVerifiedAt !== null) {
+              return false;
+            }
+
+            await tx.insert(emailVerificationTokens).values({
+              id: tokenId,
+              memberId: member.id,
+              tokenHash: hashOpaqueToken(verificationToken),
+              expiresAt: new Date(toEpochMs(expiresAt)),
+              usedAt: null,
+              createdAt: new Date(toEpochMs(now)),
+            });
+
+            return true;
           });
+
+          if (!issued) {
+            return err({ kind: "ALREADY_VERIFIED" });
+          }
 
           const delivery = await deps.emailSender.send(
             buildVerificationEmail(
               member.emailState.email,
               member.displayName,
-              normalizedBaseUrl,
+              appBaseUrl,
               verificationToken,
             ),
           );
@@ -586,6 +656,17 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
       member: Member,
       input: UpdateProfileInput,
     ): Promise<Result<Member, UpdateProfileError>> {
+      if (
+        input.displayName === undefined &&
+        input.birthdate === undefined &&
+        input.timezone === undefined
+      ) {
+        return err({
+          kind: "VALIDATION_FAILED",
+          fields: [{ field: "body", code: "EMPTY_UPDATE" }],
+        });
+      }
+
       const now = deps.clock.now();
       const fieldErrors: ProfileFieldValidationError[] = [];
 
@@ -610,43 +691,43 @@ export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService
       }
 
       let nextBirthdate: Birthdate | undefined;
-      if (input.birthdate !== undefined) {
+      if (input.birthdate !== undefined || nextTimezone !== undefined) {
         const effectiveTimezone = nextTimezone ?? member.timezone;
         const asOfDate = toPlainDateInTimezone(now, effectiveTimezone);
-        const parsed = createBirthdate(input.birthdate, asOfDate);
+        const birthdateCandidate = input.birthdate ?? member.birthdate;
+        const parsed = createBirthdate(birthdateCandidate, asOfDate);
         if (!parsed.ok) {
           fieldErrors.push({ field: "birthdate", code: parsed.error });
-        } else {
+        } else if (input.birthdate !== undefined) {
           nextBirthdate = parsed.value;
         }
       }
 
-      if (fieldErrors.length > 0) {
+      const nonEmptyErrors = fromArray(fieldErrors);
+      if (nonEmptyErrors !== undefined) {
         return err({
           kind: "VALIDATION_FAILED",
-          fields: fieldErrors,
+          fields: nonEmptyErrors,
         });
       }
 
-      const patch: MemberProfilePatch = {
-        ...(nextDisplayName !== undefined ? { displayName: nextDisplayName } : {}),
-        ...(nextBirthdate !== undefined ? { birthdate: nextBirthdate } : {}),
-        ...(nextTimezone !== undefined ? { timezone: nextTimezone } : {}),
-      };
-
-      const updatedMember = updateMemberProfile(member, patch, now);
-
-      await deps.db.db
+      const updatedRows = await deps.db.db
         .update(members)
         .set({
-          displayName: updatedMember.displayName,
-          birthdate: updatedMember.birthdate,
-          timezone: updatedMember.timezone,
-          updatedAt: new Date(toEpochMs(updatedMember.updatedAt)),
+          ...(nextDisplayName !== undefined ? { displayName: nextDisplayName } : {}),
+          ...(nextBirthdate !== undefined ? { birthdate: nextBirthdate } : {}),
+          ...(nextTimezone !== undefined ? { timezone: nextTimezone } : {}),
+          updatedAt: new Date(toEpochMs(now)),
         })
-        .where(eq(members.id, member.id));
+        .where(eq(members.id, member.id))
+        .returning();
 
-      return ok(updatedMember);
+      const updatedRow = updatedRows[0];
+      if (updatedRow === undefined) {
+        return err({ kind: "MEMBER_NOT_FOUND" });
+      }
+
+      return ok(hydrateMember(updatedRow));
     },
   };
 }

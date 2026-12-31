@@ -2,13 +2,17 @@ import { createTransport } from "nodemailer";
 import type { EmailMessage, EmailSender, EmailSendError } from "../../application/ports";
 import { err, ok, type Result } from "../../shared/result";
 
+export type SmtpAuth = {
+  readonly user: string;
+  readonly pass: string;
+};
+
 export type SmtpEmailSenderConfig = {
   readonly host: string;
   readonly port: number;
   readonly from: string;
   readonly secure?: boolean;
-  readonly user?: string;
-  readonly pass?: string;
+  readonly auth?: SmtpAuth;
 };
 
 export function createSmtpEmailSender(config: SmtpEmailSenderConfig): EmailSender {
@@ -16,14 +20,7 @@ export function createSmtpEmailSender(config: SmtpEmailSenderConfig): EmailSende
     host: config.host,
     port: config.port,
     secure: config.secure ?? false,
-    ...(config.user !== undefined && config.pass !== undefined
-      ? {
-          auth: {
-            user: config.user,
-            pass: config.pass,
-          },
-        }
-      : {}),
+    ...(config.auth !== undefined ? { auth: config.auth } : {}),
   });
 
   return {

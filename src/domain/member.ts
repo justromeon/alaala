@@ -19,7 +19,7 @@ const MIN_HANDLE_LENGTH = 3;
 const MAX_HANDLE_LENGTH = 30;
 const MAX_DISPLAY_NAME_LENGTH = 50;
 const MIN_PASSWORD_LENGTH = 8;
-const MAX_PASSWORD_LENGTH = 128;
+export const MAX_PASSWORD_LENGTH = 128;
 
 const emailSchema = z.email();
 

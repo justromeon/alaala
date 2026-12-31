@@ -13,6 +13,8 @@ const ARGON2ID_OPTIONS: Options = {
 const DUMMY_ARGON2ID_HASH =
   "$argon2id$v=19$m=19456,t=2,p=1$MOv3xDgjboAIWU2fqAJqxg$ZqhhNeZ+OgbVQb6RC9LH3lxTeHV9cswLdUtoZdHJMyk";
 
+const DUMMY_TIMING_CANDIDATE = "alaala-timing-equalizer";
+
 export async function hashPassword(password: PlainPassword): Promise<PasswordHash> {
   const encoded = await hash(password, ARGON2ID_OPTIONS);
   const branded = createPasswordHash(encoded);
@@ -33,11 +35,10 @@ export async function verifyPassword(
   }
 }
 
-export async function verifyPasswordAgainstDummy(candidate: string): Promise<boolean> {
+export async function equalizePasswordTiming(): Promise<void> {
   try {
-    await verify(DUMMY_ARGON2ID_HASH, candidate);
+    await verify(DUMMY_ARGON2ID_HASH, DUMMY_TIMING_CANDIDATE);
   } catch {
-    // Ignore errors; always return false.
+    // Ignore errors; used strictly for timing parity.
   }
-  return false;
 }
