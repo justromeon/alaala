@@ -8,6 +8,11 @@
     "node": ">=22"
   },
   "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx src/infrastructure/db/migrate.ts",
+    "db:studio": "drizzle-kit studio",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -18,15 +23,24 @@
     "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
   },
   "dependencies": {
+    "@hono/node-server": "^2.2.0",
+    "@hono/zod-openapi": "^1.7.3",
+    "@scalar/hono-api-reference": "^0.12.34",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^5.0.7",
+    "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
     "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.2.0",
     "fast-check": "^5.0.1",
     "prettier": "^3.10.3",
+    "tsx": "^4.23.18",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.79.0",
     "vitest": "^5.1.2"

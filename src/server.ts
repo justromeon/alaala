@@ -1,0 +1,56 @@
+import { serve } from "@hono/node-server";
+import { loadDotEnvIfPresent, parseEnv } from "./config/env";
+import { createApp } from "./http/app";
+import { systemClock } from "./infrastructure/clock";
+import { createDatabaseClient } from "./infrastructure/db/client";
+import {
+  unconfiguredEmailSender,
+  unconfiguredImageStore,
+} from "./infrastructure/unconfigured-adapters";
+
+function startServer(): void {
+  loadDotEnvIfPresent();
+
+  const envResult = parseEnv(process.env);
+  if (!envResult.ok) {
+    console.error("Invalid environment configuration:", envResult.error.issues.join("; "));
+    process.exitCode = 1;
+    return;
+  }
+
+  const db = createDatabaseClient({ connectionString: envResult.value.databaseUrl });
+  const app = createApp({
+    db,
+    clock: systemClock,
+    emailSender: unconfiguredEmailSender,
+    imageStore: unconfiguredImageStore,
+  });
+
+  const server = serve(
+    {
+      fetch: app.fetch,
+      port: envResult.value.port,
+    },
+    (info) => {
+      console.log(`Alaala server listening on http://localhost:${String(info.port)}`);
+    },
+  );
+
+  const shutdown = (signal: string): void => {
+    console.log(`Received ${signal}, shutting down...`);
+    server.close(() => {
+      void db.close().then(() => {
+        process.exit(0);
+      });
+    });
+  };
+
+  process.on("SIGINT", () => {
+    shutdown("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    shutdown("SIGTERM");
+  });
+}
+
+startServer();
