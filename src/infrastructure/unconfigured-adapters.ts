@@ -21,7 +21,7 @@ function storageUnavailable<T>(): Promise<Result<T, ImageStoreError>> {
 }
 
 /**
- * Fail-closed placeholder EmailSender until SMTP/Mailpit delivery is wired in issue #3.
+ * Fail-closed placeholder EmailSender used when SMTP environment variables are not configured.
  */
 export const unconfiguredEmailSender: EmailSender = {
   send(_message: EmailMessage): Promise<Result<void, EmailSendError>> {

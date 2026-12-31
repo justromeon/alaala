@@ -1,15 +1,22 @@
 import * as fc from "fast-check";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import {
+  addMilliseconds,
   createIanaTimezone,
   createLocalTime,
+  createMilliseconds,
   createPlainDate,
+  createSeconds,
   createUtcTimestamp,
+  secondsToMilliseconds,
   toEpochMs,
+  toPlainDateInTimezone,
   utcTimestampFromEpochMs,
   type IanaTimezone,
   type LocalTime,
+  type Milliseconds,
   type PlainDate,
+  type Seconds,
   type UtcTimestamp,
 } from "./time";
 
@@ -264,5 +271,48 @@ describe("IanaTimezone", () => {
     expectTypeOf<IanaTimezone>().not.toEqualTypeOf<UtcTimestamp>();
     expectTypeOf<IanaTimezone>().not.toEqualTypeOf<LocalTime>();
     expectTypeOf<string>().not.toExtend<IanaTimezone>();
+  });
+});
+
+describe("toPlainDateInTimezone", () => {
+  it("converts a UTC timestamp to the local calendar PlainDate across timezone boundaries", () => {
+    const instant = createUtcTimestamp("2026-05-01T02:30:00.000Z");
+    const manila = createIanaTimezone("Asia/Manila");
+    const losAngeles = createIanaTimezone("America/Los_Angeles");
+    const utc = createIanaTimezone("UTC");
+    if (!instant.ok || !manila.ok || !losAngeles.ok || !utc.ok) {
+      throw new Error("expected valid time fixtures");
+    }
+
+    expect(toPlainDateInTimezone(instant.value, utc.value)).toBe("2026-05-01");
+    expect(toPlainDateInTimezone(instant.value, manila.value)).toBe("2026-05-01");
+    expect(toPlainDateInTimezone(instant.value, losAngeles.value)).toBe("2026-04-30");
+  });
+});
+
+describe("Seconds and Milliseconds", () => {
+  it("validates non-negative durations, converts units explicitly, and adds to UtcTimestamp", () => {
+    const secs = createSeconds(90);
+    const ms = createMilliseconds(1500);
+    const base = createUtcTimestamp("2026-05-01T09:00:00.000Z");
+    if (!secs.ok || !ms.ok || !base.ok) {
+      throw new Error("expected valid duration fixtures");
+    }
+
+    expect(secondsToMilliseconds(secs.value)).toBe(90_000);
+    expect(addMilliseconds(base.value, secondsToMilliseconds(secs.value))).toEqual({
+      ok: true,
+      value: "2026-05-01T09:01:30.000Z",
+    });
+    expect(addMilliseconds(base.value, ms.value)).toEqual({
+      ok: true,
+      value: "2026-05-01T09:00:01.500Z",
+    });
+
+    expect(createSeconds(-1)).toEqual({ ok: false, error: "INVALID_DURATION" });
+    expect(createMilliseconds(Number.NaN)).toEqual({ ok: false, error: "INVALID_DURATION" });
+    expectTypeOf<Seconds>().not.toEqualTypeOf<Milliseconds>();
+    expectTypeOf<number>().not.toExtend<Seconds>();
+    expectTypeOf<number>().not.toExtend<Milliseconds>();
   });
 });

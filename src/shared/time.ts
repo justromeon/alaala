@@ -1,4 +1,4 @@
-import { createBrandedValidator, type Brand } from "./brand";
+import { createBrandedTransform, createBrandedValidator, type Brand } from "./brand";
 import { err, ok, type Result } from "./result";
 
 const PLAIN_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -18,6 +18,30 @@ export type LocalTimeError = "INVALID_FORMAT" | "INVALID_TIME";
 
 export type IanaTimezone = Brand<string, "IanaTimezone">;
 export type IanaTimezoneError = "INVALID_TIMEZONE";
+
+export type Seconds = Brand<number, "Seconds">;
+export type Milliseconds = Brand<number, "Milliseconds">;
+export type DurationError = "INVALID_DURATION";
+
+export const createSeconds = createBrandedValidator<number, "Seconds", DurationError>((input) => {
+  if (!Number.isFinite(input) || input < 0) {
+    return err("INVALID_DURATION");
+  }
+  return ok(input);
+});
+
+export const createMilliseconds = createBrandedValidator<number, "Milliseconds", DurationError>(
+  (input) => {
+    if (!Number.isFinite(input) || input < 0) {
+      return err("INVALID_DURATION");
+    }
+    return ok(input);
+  },
+);
+
+export const secondsToMilliseconds = createBrandedTransform<Seconds, number, "Milliseconds">(
+  (seconds) => seconds * 1000,
+);
 
 const CANONICAL_IANA_TIMEZONES: ReadonlyMap<string, string> = (() => {
   const map = new Map<string, string>();
@@ -130,6 +154,13 @@ export function toEpochMs(timestamp: UtcTimestamp): number {
   return Date.parse(timestamp);
 }
 
+export function addMilliseconds(
+  timestamp: UtcTimestamp,
+  duration: Milliseconds,
+): Result<UtcTimestamp, UtcTimestampError> {
+  return utcTimestampFromEpochMs(toEpochMs(timestamp) + duration);
+}
+
 export const createLocalTime = createBrandedValidator<string, "LocalTime", LocalTimeError>(
   (input) => {
     const match = LOCAL_TIME_REGEX.exec(input);
@@ -162,3 +193,27 @@ export const createIanaTimezone = createBrandedValidator<string, "IanaTimezone",
     return ok(canonical);
   },
 );
+
+export function toPlainDateInTimezone(timestamp: UtcTimestamp, timezone: IanaTimezone): PlainDate {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const parts = formatter.formatToParts(new Date(toEpochMs(timestamp)));
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+
+  if (year === undefined || month === undefined || day === undefined) {
+    throw new Error(`Failed to format calendar date in timezone ${timezone}`);
+  }
+
+  const parsed = createPlainDate(`${year.padStart(4, "0")}-${month}-${day}`);
+  if (!parsed.ok) {
+    throw new Error(`Intl.DateTimeFormat produced invalid PlainDate: ${year}-${month}-${day}`);
+  }
+
+  return parsed.value;
+}
