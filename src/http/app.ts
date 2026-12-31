@@ -1,13 +1,18 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { Scalar } from "@scalar/hono-api-reference";
+import { createMemberAuthService } from "../application/member-auth";
 import type { Clock, EmailSender, ImageStore } from "../application/ports";
 import type { DatabaseClient } from "../infrastructure/db/client";
+import { registerMemberAuthRoutes } from "./member-auth-routes";
+
+const DEFAULT_APP_BASE_URL = "http://localhost:3000";
 
 export type AppAdapters = {
   readonly db: DatabaseClient;
   readonly clock: Clock;
   readonly emailSender: EmailSender;
   readonly imageStore: ImageStore;
+  readonly appBaseUrl?: string;
 };
 
 const healthyResponseSchema = z
@@ -52,6 +57,14 @@ const healthRoute = createRoute({
 });
 
 export function createApp(adapters: AppAdapters): OpenAPIHono {
+  const appBaseUrl = (adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL).replace(/\/+$/, "");
+  const authService = createMemberAuthService({
+    db: adapters.db,
+    clock: adapters.clock,
+    emailSender: adapters.emailSender,
+    appBaseUrl,
+  });
+
   const app = new OpenAPIHono();
 
   app.openapi(healthRoute, async (c) => {
@@ -77,6 +90,10 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
       },
       200,
     );
+  });
+
+  registerMemberAuthRoutes(app, authService, {
+    cookieSecure: appBaseUrl.startsWith("https://"),
   });
 
   app.doc31("/api/openapi.json", {

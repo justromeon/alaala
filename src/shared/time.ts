@@ -162,3 +162,27 @@ export const createIanaTimezone = createBrandedValidator<string, "IanaTimezone",
     return ok(canonical);
   },
 );
+
+export function toPlainDateInTimezone(timestamp: UtcTimestamp, timezone: IanaTimezone): PlainDate {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const parts = formatter.formatToParts(new Date(toEpochMs(timestamp)));
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+
+  if (year === undefined || month === undefined || day === undefined) {
+    throw new Error(`Failed to format calendar date in timezone ${timezone}`);
+  }
+
+  const parsed = createPlainDate(`${year.padStart(4, "0")}-${month}-${day}`);
+  if (!parsed.ok) {
+    throw new Error(`Intl.DateTimeFormat produced invalid PlainDate: ${year}-${month}-${day}`);
+  }
+
+  return parsed.value;
+}

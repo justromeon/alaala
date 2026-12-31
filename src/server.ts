@@ -3,6 +3,7 @@ import { loadDotEnvIfPresent, parseEnv } from "./config/env";
 import { createApp } from "./http/app";
 import { systemClock } from "./infrastructure/clock";
 import { createDatabaseClient } from "./infrastructure/db/client";
+import { createSmtpEmailSender } from "./infrastructure/email/smtp-email-sender";
 import {
   unconfiguredEmailSender,
   unconfiguredImageStore,
@@ -24,11 +25,17 @@ function startServer(): void {
       console.error("Idle PostgreSQL client error:", error);
     },
   });
+  const emailSender =
+    envResult.value.smtp !== undefined
+      ? createSmtpEmailSender(envResult.value.smtp)
+      : unconfiguredEmailSender;
+
   const app = createApp({
     db,
     clock: systemClock,
-    emailSender: unconfiguredEmailSender,
+    emailSender,
     imageStore: unconfiguredImageStore,
+    appBaseUrl: envResult.value.appBaseUrl,
   });
 
   const server = serve(

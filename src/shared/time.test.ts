@@ -6,6 +6,7 @@ import {
   createPlainDate,
   createUtcTimestamp,
   toEpochMs,
+  toPlainDateInTimezone,
   utcTimestampFromEpochMs,
   type IanaTimezone,
   type LocalTime,
@@ -264,5 +265,21 @@ describe("IanaTimezone", () => {
     expectTypeOf<IanaTimezone>().not.toEqualTypeOf<UtcTimestamp>();
     expectTypeOf<IanaTimezone>().not.toEqualTypeOf<LocalTime>();
     expectTypeOf<string>().not.toExtend<IanaTimezone>();
+  });
+});
+
+describe("toPlainDateInTimezone", () => {
+  it("converts a UTC timestamp to the local calendar PlainDate across timezone boundaries", () => {
+    const instant = createUtcTimestamp("2026-05-01T02:30:00.000Z");
+    const manila = createIanaTimezone("Asia/Manila");
+    const losAngeles = createIanaTimezone("America/Los_Angeles");
+    const utc = createIanaTimezone("UTC");
+    if (!instant.ok || !manila.ok || !losAngeles.ok || !utc.ok) {
+      throw new Error("expected valid time fixtures");
+    }
+
+    expect(toPlainDateInTimezone(instant.value, utc.value)).toBe("2026-05-01");
+    expect(toPlainDateInTimezone(instant.value, manila.value)).toBe("2026-05-01");
+    expect(toPlainDateInTimezone(instant.value, losAngeles.value)).toBe("2026-04-30");
   });
 });
