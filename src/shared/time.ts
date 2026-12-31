@@ -4,6 +4,7 @@ import { err, ok, type Result } from "./result";
 const PLAIN_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 const UTC_TIMESTAMP_REGEX =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-](\d{2}):(\d{2}))$/;
+const CANONICAL_UTC_ISO_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const LOCAL_TIME_REGEX = /^(\d{2}):(\d{2})$/;
 
 export type PlainDate = Brand<string, "PlainDate">;
@@ -18,7 +19,15 @@ export type LocalTimeError = "INVALID_FORMAT" | "INVALID_TIME";
 export type IanaTimezone = Brand<string, "IanaTimezone">;
 export type IanaTimezoneError = "INVALID_TIMEZONE";
 
-const SUPPORTED_IANA_TIMEZONES = new Set<string>(["UTC", ...Intl.supportedValuesOf("timeZone")]);
+const CANONICAL_IANA_TIMEZONES: ReadonlyMap<string, string> = (() => {
+  const map = new Map<string, string>();
+  map.set("utc", "UTC");
+  map.set("etc/utc", "UTC");
+  for (const zone of Intl.supportedValuesOf("timeZone")) {
+    map.set(zone.toLowerCase(), zone);
+  }
+  return map;
+})();
 
 function isLeapYear(year: number): boolean {
   return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
@@ -95,7 +104,12 @@ export const createUtcTimestamp = createBrandedValidator<string, "UtcTimestamp",
       return err("INVALID_TIMESTAMP");
     }
 
-    return ok(new Date(parsedMs).toISOString());
+    const canonicalIso = new Date(parsedMs).toISOString();
+    if (!CANONICAL_UTC_ISO_REGEX.test(canonicalIso) || canonicalIso.startsWith("0000-")) {
+      return err("INVALID_TIMESTAMP");
+    }
+
+    return ok(canonicalIso);
   },
 );
 
@@ -140,18 +154,11 @@ export const createIanaTimezone = createBrandedValidator<string, "IanaTimezone",
       return err("INVALID_TIMEZONE");
     }
 
-    try {
-      const canonical = new Intl.DateTimeFormat("en-US", {
-        timeZone: input,
-      }).resolvedOptions().timeZone;
-
-      if (!SUPPORTED_IANA_TIMEZONES.has(canonical)) {
-        return err("INVALID_TIMEZONE");
-      }
-
-      return ok(canonical);
-    } catch {
+    const canonical = CANONICAL_IANA_TIMEZONES.get(input.toLowerCase());
+    if (canonical === undefined) {
       return err("INVALID_TIMEZONE");
     }
+
+    return ok(canonical);
   },
 );

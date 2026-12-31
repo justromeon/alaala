@@ -9,16 +9,7 @@ const postgresUrlSchema = z.string().refine((value) => {
   } catch {
     return false;
   }
-}, "DATABASE_URL must be a valid postgres:// or postgresql:// URL");
-
-const httpUrlSchema = z.string().refine((value) => {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}, "APP_BASE_URL must be a valid http:// or https:// URL");
+}, "must be a valid postgres:// or postgresql:// URL");
 
 const portSchema = z
   .string()
@@ -31,19 +22,32 @@ const portSchema = z
 const envSchema = z.object({
   PORT: portSchema.default(3000),
   DATABASE_URL: postgresUrlSchema,
-  APP_BASE_URL: httpUrlSchema.default("http://localhost:3000"),
 });
 
 export type AppEnv = {
   readonly port: number;
   readonly databaseUrl: string;
-  readonly appBaseUrl: string;
 };
 
 export type EnvParseError = {
   readonly kind: "INVALID_ENV";
   readonly issues: readonly string[];
 };
+
+export function parsePostgresUrl(
+  raw: string | undefined,
+  envName: string,
+): Result<string, EnvParseError> {
+  const parsed = postgresUrlSchema.safeParse(raw);
+  if (!parsed.success) {
+    return err({
+      kind: "INVALID_ENV",
+      issues: parsed.error.issues.map((issue) => `${envName}: ${issue.message}`),
+    });
+  }
+
+  return ok(parsed.data);
+}
 
 export function parseEnv(
   raw: Readonly<Record<string, string | undefined>>,
@@ -59,7 +63,6 @@ export function parseEnv(
   return ok({
     port: parsed.data.PORT,
     databaseUrl: parsed.data.DATABASE_URL,
-    appBaseUrl: parsed.data.APP_BASE_URL,
   });
 }
 

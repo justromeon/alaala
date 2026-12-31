@@ -100,11 +100,6 @@ export function createInMemoryImageStore(): InMemoryImageStore {
       return Promise.resolve(ok(undefined));
     },
     presignGetUrl(key: ImageKey, now: UtcTimestamp): Promise<Result<string, ImageStoreError>> {
-      if (!objects.has(key)) {
-        return Promise.resolve(
-          err({ kind: "STORAGE_UNAVAILABLE", message: `Object not found: ${key}` }),
-        );
-      }
       const bucket = Math.floor(toEpochMs(now) / (15 * 60 * 1000));
       return Promise.resolve(
         ok(`https://memory-store.local/${encodeURI(key)}?bucket=${String(bucket)}`),

@@ -13,22 +13,15 @@ import {
   type UtcTimestamp,
 } from "./time";
 
-function isLeapYear(year: number): boolean {
-  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-}
-
-function daysInMonth(year: number, month: number): number {
-  switch (month) {
-    case 2:
-      return isLeapYear(year) ? 29 : 28;
-    case 4:
-    case 6:
-    case 9:
-    case 11:
-      return 30;
-    default:
-      return 31;
+function isValidDateViaJsCalendar(year: number, month: number, day: number): boolean {
+  if (year < 1 || month < 1 || month > 12 || day < 1) {
+    return false;
   }
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return (
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+  );
 }
 
 describe("PlainDate", () => {
@@ -50,7 +43,7 @@ describe("PlainDate", () => {
     });
   });
 
-  it("matches exact Gregorian calendar validity across arbitrary year/month/day triples", async () => {
+  it("matches JS UTC calendar validity across arbitrary year/month/day triples", async () => {
     await fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 9999 }),
@@ -59,8 +52,7 @@ describe("PlainDate", () => {
         (year, month, day) => {
           const formatted = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
           const result = createPlainDate(formatted);
-          const expectedValid =
-            month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month);
+          const expectedValid = isValidDateViaJsCalendar(year, month, day);
 
           expect(result.ok).toBe(expectedValid);
           if (result.ok) {
@@ -93,7 +85,7 @@ describe("UtcTimestamp", () => {
     });
   });
 
-  it("rejects naive timestamps without offset, rolled-over calendar dates, and out-of-range times", () => {
+  it("rejects naive timestamps, rolled-over calendar dates, out-of-range times, and year 0000/10000 overflows", () => {
     expect(createUtcTimestamp("2026-05-01T09:00:00")).toEqual({
       ok: false,
       error: "INVALID_FORMAT",
@@ -115,6 +107,14 @@ describe("UtcTimestamp", () => {
       ok: false,
       error: "INVALID_TIMESTAMP",
     });
+    expect(createUtcTimestamp("0001-01-01T00:00:00+08:00")).toEqual({
+      ok: false,
+      error: "INVALID_TIMESTAMP",
+    });
+    expect(createUtcTimestamp("9999-12-31T23:59:59-08:00")).toEqual({
+      ok: false,
+      error: "INVALID_TIMESTAMP",
+    });
     expect(utcTimestampFromEpochMs(Number.NaN)).toEqual({
       ok: false,
       error: "INVALID_TIMESTAMP",
@@ -125,8 +125,7 @@ describe("UtcTimestamp", () => {
     });
   });
 
-  it("round-trips epoch milliseconds and is idempotent under createUtcTimestamp", async () => {
-    // 1970-01-01 through 2999-12-31 in epoch ms
+  it("round-trips epoch milliseconds and normalizes explicit offsets idempotently", async () => {
     const minMs = Date.UTC(1970, 0, 1);
     const maxMs = Date.UTC(2999, 11, 31, 23, 59, 59, 999);
 
@@ -140,6 +139,28 @@ describe("UtcTimestamp", () => {
         expect(toEpochMs(created.value)).toBe(epochMs);
         expect(createUtcTimestamp(created.value)).toEqual(created);
       }),
+    );
+
+    await fc.assert(
+      fc.property(
+        fc.integer({ min: 1970, max: 2100 }),
+        fc.integer({ min: 1, max: 12 }),
+        fc.integer({ min: 1, max: 28 }),
+        fc.integer({ min: 0, max: 23 }),
+        fc.integer({ min: 0, max: 59 }),
+        fc.constantFrom("+", "-"),
+        fc.integer({ min: 0, max: 14 }),
+        fc.constantFrom(0, 30, 45),
+        (year, month, day, hour, minute, sign, offH, offM) => {
+          const input = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00${sign}${String(offH).padStart(2, "0")}:${String(offM).padStart(2, "0")}`;
+          const parsed = createUtcTimestamp(input);
+          expect(parsed.ok).toBe(true);
+          if (!parsed.ok) return;
+
+          expect(createUtcTimestamp(parsed.value)).toEqual(parsed);
+          expect(toEpochMs(parsed.value)).toBe(Date.parse(input));
+        },
+      ),
     );
   });
 
@@ -190,7 +211,7 @@ describe("LocalTime", () => {
 });
 
 describe("IanaTimezone", () => {
-  it("accepts and canonicalizes valid IANA timezones while rejecting offsets and invalid names", () => {
+  it("accepts and canonicalizes valid IANA timezones while rejecting offsets, abbreviations, and invalid names", () => {
     expect(createIanaTimezone("UTC")).toEqual({ ok: true, value: "UTC" });
     expect(createIanaTimezone("Etc/UTC")).toEqual({ ok: true, value: "UTC" });
     expect(createIanaTimezone("Asia/Manila")).toEqual({ ok: true, value: "Asia/Manila" });
@@ -204,7 +225,10 @@ describe("IanaTimezone", () => {
     expect(createIanaTimezone(" UTC ")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
     expect(createIanaTimezone("+08:00")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
     expect(createIanaTimezone("-05:00")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
+    expect(createIanaTimezone("GMT+0")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
+    expect(createIanaTimezone("GMT-0")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
     expect(createIanaTimezone("GMT+8")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
+    expect(createIanaTimezone("EST")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
     expect(createIanaTimezone("Mars/Olympus")).toEqual({ ok: false, error: "INVALID_TIMEZONE" });
   });
 

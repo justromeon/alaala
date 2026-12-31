@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
-import { loadDotEnvIfPresent } from "../config/env";
+import { loadDotEnvIfPresent, parsePostgresUrl } from "../config/env";
 import {
   createDatabaseClient,
   migrateDatabase,
@@ -8,53 +8,65 @@ import {
 } from "../infrastructure/db/client";
 
 const DEFAULT_TEST_DATABASE_URL = "postgres://alaala:alaala@localhost:5432/alaala_test";
-const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
 
 export type TestDatabase = {
   readonly client: DatabaseClient;
-  readonly schemaName: string;
+  readonly databaseName: string;
   readonly reset: () => Promise<void>;
   readonly teardown: () => Promise<void>;
 };
 
 function resolveTestDatabaseUrl(): string {
   loadDotEnvIfPresent();
-  return process.env["TEST_DATABASE_URL"] ?? DEFAULT_TEST_DATABASE_URL;
+  const raw = process.env["TEST_DATABASE_URL"] ?? DEFAULT_TEST_DATABASE_URL;
+  const parsed = parsePostgresUrl(raw, "TEST_DATABASE_URL");
+  if (!parsed.ok) {
+    throw new Error(`Invalid test database configuration: ${parsed.error.issues.join("; ")}`);
+  }
+  return parsed.value;
 }
 
 function quoteIdentifier(identifier: string): string {
   return `"${identifier.replaceAll('"', '""')}"`;
 }
 
-export async function createTestDatabase(): Promise<TestDatabase> {
-  const connectionString = resolveTestDatabaseUrl();
-  const schemaName = `test_${randomUUID().replaceAll("-", "_")}`;
+function withDatabaseName(connectionString: string, databaseName: string): string {
+  const url = new URL(connectionString);
+  url.pathname = `/${databaseName}`;
+  return url.toString();
+}
 
-  const adminPool = new Pool({ connectionString });
+export async function createTestDatabase(): Promise<TestDatabase> {
+  const baseConnectionString = resolveTestDatabaseUrl();
+  const databaseName = `alaala_test_${randomUUID().replaceAll("-", "_")}`;
+
+  const adminPool = new Pool({ connectionString: baseConnectionString });
   try {
-    await adminPool.query(`CREATE SCHEMA ${quoteIdentifier(schemaName)}`);
+    await adminPool.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
   } catch (error) {
     await adminPool.end();
     throw error;
   }
 
-  const client = createDatabaseClient({ connectionString, schemaName });
+  const client = createDatabaseClient({
+    connectionString: withDatabaseName(baseConnectionString, databaseName),
+  });
+
   try {
-    await migrateDatabase(client.db, { migrationsSchema: schemaName });
+    await migrateDatabase(client.db);
   } catch (error) {
     await client.close();
-    await adminPool.query(`DROP SCHEMA IF EXISTS ${quoteIdentifier(schemaName)} CASCADE`);
+    await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`);
     await adminPool.end();
     throw error;
   }
 
   return {
     client,
-    schemaName,
+    databaseName,
     async reset(): Promise<void> {
       const result = await client.pool.query<{ tablename: string }>(
-        "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename <> $2",
-        [schemaName, DRIZZLE_MIGRATIONS_TABLE],
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
       );
 
       if (result.rows.length === 0) {
@@ -62,7 +74,7 @@ export async function createTestDatabase(): Promise<TestDatabase> {
       }
 
       const qualifiedTables = result.rows
-        .map((row) => `${quoteIdentifier(schemaName)}.${quoteIdentifier(row.tablename)}`)
+        .map((row) => `"public".${quoteIdentifier(row.tablename)}`)
         .join(", ");
 
       await client.pool.query(`TRUNCATE TABLE ${qualifiedTables} RESTART IDENTITY CASCADE`);
@@ -70,7 +82,9 @@ export async function createTestDatabase(): Promise<TestDatabase> {
     async teardown(): Promise<void> {
       await client.close();
       try {
-        await adminPool.query(`DROP SCHEMA IF EXISTS ${quoteIdentifier(schemaName)} CASCADE`);
+        await adminPool.query(
+          `DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`,
+        );
       } finally {
         await adminPool.end();
       }

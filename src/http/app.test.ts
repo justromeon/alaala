@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createDatabaseClient } from "../infrastructure/db/client";
+import { createDatabaseClient, type DatabaseClient } from "../infrastructure/db/client";
 import { createUtcTimestamp } from "../shared/time";
 import { createTestDatabase, type TestDatabase } from "../testing/db-harness";
 import { createFakeClock, createFakeEmailSender, createInMemoryImageStore } from "../testing/fakes";
@@ -11,6 +11,15 @@ function mustTimestamp(raw: string) {
     throw new Error(`Invalid test timestamp: ${raw}`);
   }
   return result.value;
+}
+
+function createTestApp(db: DatabaseClient, isoNow = "2026-05-01T09:00:00.000Z") {
+  return createApp({
+    db,
+    clock: createFakeClock(mustTimestamp(isoNow)),
+    emailSender: createFakeEmailSender(),
+    imageStore: createInMemoryImageStore(),
+  });
 }
 
 describe("createApp foundation tracer bullet", () => {
@@ -30,12 +39,7 @@ describe("createApp foundation tracer bullet", () => {
 
   it("serves GET /api/health with 200 and real PostgreSQL verification using the injected Clock", async () => {
     const fixedNow = mustTimestamp("2026-05-01T09:00:00.000Z");
-    const app = createApp({
-      db: testDb.client,
-      clock: createFakeClock(fixedNow),
-      emailSender: createFakeEmailSender(),
-      imageStore: createInMemoryImageStore(),
-    });
+    const app = createTestApp(testDb.client, fixedNow);
 
     const response = await app.request("/api/health");
     expect(response.status).toBe(200);
@@ -55,12 +59,7 @@ describe("createApp foundation tracer bullet", () => {
     });
 
     try {
-      const app = createApp({
-        db: unreachableDb,
-        clock: createFakeClock(fixedNow),
-        emailSender: createFakeEmailSender(),
-        imageStore: createInMemoryImageStore(),
-      });
+      const app = createTestApp(unreachableDb, fixedNow);
 
       const response = await app.request("/api/health");
       expect(response.status).toBe(503);
@@ -75,12 +74,7 @@ describe("createApp foundation tracer bullet", () => {
   });
 
   it("exposes generated OpenAPI JSON at GET /api/openapi.json documenting /api/health", async () => {
-    const app = createApp({
-      db: testDb.client,
-      clock: createFakeClock(mustTimestamp("2026-05-01T09:00:00.000Z")),
-      emailSender: createFakeEmailSender(),
-      imageStore: createInMemoryImageStore(),
-    });
+    const app = createTestApp(testDb.client);
 
     const response = await app.request("/api/openapi.json");
     expect(response.status).toBe(200);
@@ -106,12 +100,7 @@ describe("createApp foundation tracer bullet", () => {
   });
 
   it("exposes Scalar API documentation UI at GET /api/docs pointing to /api/openapi.json", async () => {
-    const app = createApp({
-      db: testDb.client,
-      clock: createFakeClock(mustTimestamp("2026-05-01T09:00:00.000Z")),
-      emailSender: createFakeEmailSender(),
-      imageStore: createInMemoryImageStore(),
-    });
+    const app = createTestApp(testDb.client);
 
     const response = await app.request("/api/docs");
     expect(response.status).toBe(200);

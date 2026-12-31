@@ -4,49 +4,57 @@ import { createDatabaseClient } from "../infrastructure/db/client";
 import { createTestDatabase } from "./db-harness";
 
 describe("PostgreSQL integration test harness", () => {
-  it("runs Drizzle migrations in isolated schemas, resets tables between cases, and drops schemas on teardown", async () => {
+  it("isolates parallel databases including public enums and foreign keys, resets tables, and drops databases on teardown", async () => {
     const dbA = await createTestDatabase();
     const dbB = await createTestDatabase();
 
     try {
-      expect(dbA.schemaName).not.toBe(dbB.schemaName);
-
-      // Verify connectivity and that Drizzle migrations ran in each isolated schema
+      expect(dbA.databaseName).not.toBe(dbB.databaseName);
       expect(await dbA.client.checkConnection()).toEqual({ ok: true, value: undefined });
 
       const migrationsResult = await dbA.client.pool.query<{ count: string }>(
-        `SELECT count(*)::text AS count FROM "${dbA.schemaName}"."__drizzle_migrations"`,
+        'SELECT count(*)::text AS count FROM "drizzle"."__drizzle_migrations"',
       );
       expect(Number(migrationsResult.rows[0]?.count ?? "0")).toBeGreaterThanOrEqual(1);
 
-      // Create an ephemeral table in both schemas to verify schema isolation and reset()
+      // Exercise Drizzle-generated DDL shapes: public-qualified enums and public-qualified foreign keys.
+      for (const instance of [dbA, dbB]) {
+        await instance.client.db.execute(
+          sql`CREATE TYPE "public"."sample_status" AS ENUM ('active', 'archived')`,
+        );
+        await instance.client.db.execute(
+          sql`CREATE TABLE "parent_items" (id SERIAL PRIMARY KEY, status "sample_status" NOT NULL)`,
+        );
+        await instance.client.db.execute(
+          sql`CREATE TABLE "child_items" (
+            id SERIAL PRIMARY KEY,
+            parent_id INTEGER NOT NULL REFERENCES "public"."parent_items"("id") ON DELETE CASCADE,
+            label TEXT NOT NULL
+          )`,
+        );
+      }
+
+      await dbA.client.db.execute(sql`INSERT INTO "parent_items" (status) VALUES ('active')`);
       await dbA.client.db.execute(
-        sql`CREATE TABLE scratch_items (id SERIAL PRIMARY KEY, label TEXT NOT NULL)`,
+        sql`INSERT INTO "child_items" (parent_id, label) VALUES (1, 'from-a')`,
       );
+      await dbB.client.db.execute(sql`INSERT INTO "parent_items" (status) VALUES ('archived')`);
       await dbB.client.db.execute(
-        sql`CREATE TABLE scratch_items (id SERIAL PRIMARY KEY, label TEXT NOT NULL)`,
+        sql`INSERT INTO "child_items" (parent_id, label) VALUES (1, 'from-b')`,
       );
 
-      await dbA.client.db.execute(sql`INSERT INTO scratch_items (label) VALUES ('from-a')`);
-      await dbB.client.db.execute(sql`INSERT INTO scratch_items (label) VALUES ('from-b')`);
-
-      const rowsA = await dbA.client.pool.query<{ label: string }>(
-        "SELECT label FROM scratch_items",
-      );
-      const rowsB = await dbB.client.pool.query<{ label: string }>(
-        "SELECT label FROM scratch_items",
-      );
+      const rowsA = await dbA.client.pool.query<{ label: string }>("SELECT label FROM child_items");
+      const rowsB = await dbB.client.pool.query<{ label: string }>("SELECT label FROM child_items");
       expect(rowsA.rows.map((r) => r.label)).toEqual(["from-a"]);
       expect(rowsB.rows.map((r) => r.label)).toEqual(["from-b"]);
 
-      // reset() truncates schema tables without touching the sibling schema or __drizzle_migrations
       await dbA.reset();
 
       const afterResetA = await dbA.client.pool.query<{ label: string }>(
-        "SELECT label FROM scratch_items",
+        "SELECT label FROM child_items",
       );
       const afterResetB = await dbB.client.pool.query<{ label: string }>(
-        "SELECT label FROM scratch_items",
+        "SELECT label FROM child_items",
       );
       expect(afterResetA.rows).toEqual([]);
       expect(afterResetB.rows.map((r) => r.label)).toEqual(["from-b"]);
@@ -55,12 +63,11 @@ describe("PostgreSQL integration test harness", () => {
       await dbB.teardown();
     }
 
-    // Confirm torn-down schema was removed from pg_namespace
     const verifier = await createTestDatabase();
     try {
-      const checkDropped = await verifier.client.pool.query<{ nspname: string }>(
-        "SELECT nspname FROM pg_namespace WHERE nspname = $1",
-        [dbA.schemaName],
+      const checkDropped = await verifier.client.pool.query<{ datname: string }>(
+        "SELECT datname FROM pg_database WHERE datname = $1",
+        [dbA.databaseName],
       );
       expect(checkDropped.rows).toEqual([]);
     } finally {
