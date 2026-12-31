@@ -18,7 +18,12 @@ function startServer(): void {
     return;
   }
 
-  const db = createDatabaseClient({ connectionString: envResult.value.databaseUrl });
+  const db = createDatabaseClient({
+    connectionString: envResult.value.databaseUrl,
+    onPoolError: (error) => {
+      console.error("Idle PostgreSQL client error:", error);
+    },
+  });
   const app = createApp({
     db,
     clock: systemClock,

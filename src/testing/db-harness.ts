@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { Pool } from "pg";
 import { loadDotEnvIfPresent, parsePostgresUrl } from "../config/env";
 import {
   createDatabaseClient,
@@ -40,11 +39,11 @@ export async function createTestDatabase(): Promise<TestDatabase> {
   const baseConnectionString = resolveTestDatabaseUrl();
   const databaseName = `alaala_test_${randomUUID().replaceAll("-", "_")}`;
 
-  const adminPool = new Pool({ connectionString: baseConnectionString });
+  const adminClient = createDatabaseClient({ connectionString: baseConnectionString });
   try {
-    await adminPool.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
+    await adminClient.pool.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
   } catch (error) {
-    await adminPool.end();
+    await adminClient.close();
     throw error;
   }
 
@@ -56,8 +55,10 @@ export async function createTestDatabase(): Promise<TestDatabase> {
     await migrateDatabase(client.db);
   } catch (error) {
     await client.close();
-    await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`);
-    await adminPool.end();
+    await adminClient.pool.query(
+      `DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`,
+    );
+    await adminClient.close();
     throw error;
   }
 
@@ -82,11 +83,11 @@ export async function createTestDatabase(): Promise<TestDatabase> {
     async teardown(): Promise<void> {
       await client.close();
       try {
-        await adminPool.query(
+        await adminClient.pool.query(
           `DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`,
         );
       } finally {
-        await adminPool.end();
+        await adminClient.close();
       }
     },
   };
