@@ -7,6 +7,12 @@ import type {
   PendingFriendship,
 } from "../domain/friendship";
 import type { SessionAuth } from "./auth-context";
+import {
+  apiErrorBody,
+  apiErrorResponseSchema,
+  validationErrorBody,
+  validationErrorResponseSchema,
+} from "./responses";
 
 const memberSummarySchema = z
   .object({
@@ -108,28 +114,46 @@ const friendshipListsResponseSchema = z
   })
   .openapi("FriendshipListsResponse");
 
-const validationErrorResponseSchema = z.object({
-  error: z.object({
-    code: z.literal("VALIDATION_FAILED"),
-    fields: z.array(
-      z.object({
-        field: z.string(),
-        code: z.string(),
-      }),
-    ),
-  }),
-});
-
-const apiErrorResponseSchema = z.object({
-  error: z.object({
-    code: z.string(),
-    message: z.string(),
-  }),
-});
-
 const friendshipIdParamSchema = z.object({
   friendshipId: z.string(),
 });
+
+const jsonApiErrorContent = {
+  "application/json": {
+    schema: apiErrorResponseSchema,
+  },
+};
+
+const jsonValidationErrorContent = {
+  "application/json": {
+    schema: validationErrorResponseSchema,
+  },
+};
+
+function pendingTransitionErrorResponses(forbiddenDescription: string) {
+  return {
+    400: {
+      description: "Invalid friendshipId format",
+      content: jsonValidationErrorContent,
+    },
+    401: {
+      description: "Authentication required",
+      content: jsonApiErrorContent,
+    },
+    403: {
+      description: forbiddenDescription,
+      content: jsonApiErrorContent,
+    },
+    404: {
+      description: "Friendship not found",
+      content: jsonApiErrorContent,
+    },
+    409: {
+      description: "Friendship is not in Pending state",
+      content: jsonApiErrorContent,
+    },
+  };
+}
 
 const lookupByHandleRoute = createRoute({
   method: "get",
@@ -152,27 +176,15 @@ const lookupByHandleRoute = createRoute({
     },
     400: {
       description: "Invalid handle syntax",
-      content: {
-        "application/json": {
-          schema: validationErrorResponseSchema,
-        },
-      },
+      content: jsonValidationErrorContent,
     },
     401: {
       description: "Authentication required",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
     404: {
       description: "No Member exists with that handle",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
   },
 });
@@ -211,27 +223,15 @@ const sendFriendshipRequestRoute = createRoute({
     },
     401: {
       description: "Authentication required",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
     404: {
       description: "Target Member handle not found",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
     409: {
       description: "Duplicate, reverse-pending, or already-accepted Friendship exists",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
   },
 });
@@ -252,11 +252,7 @@ const listFriendshipsRoute = createRoute({
     },
     401: {
       description: "Authentication required",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
   },
 });
@@ -278,46 +274,7 @@ const acceptFriendshipRoute = createRoute({
         },
       },
     },
-    400: {
-      description: "Invalid friendshipId format",
-      content: {
-        "application/json": {
-          schema: validationErrorResponseSchema,
-        },
-      },
-    },
-    401: {
-      description: "Authentication required",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    403: {
-      description: "Only the recipient can accept a pending request",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    404: {
-      description: "Friendship not found",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    409: {
-      description: "Friendship is not in Pending state",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
+    ...pendingTransitionErrorResponses("Only the recipient can accept a pending request"),
   },
 });
 
@@ -338,46 +295,7 @@ const declineFriendshipRoute = createRoute({
         },
       },
     },
-    400: {
-      description: "Invalid friendshipId format",
-      content: {
-        "application/json": {
-          schema: validationErrorResponseSchema,
-        },
-      },
-    },
-    401: {
-      description: "Authentication required",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    403: {
-      description: "Only the recipient can decline a pending request",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    404: {
-      description: "Friendship not found",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    409: {
-      description: "Friendship is not in Pending state",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
+    ...pendingTransitionErrorResponses("Only the recipient can decline a pending request"),
   },
 });
 
@@ -398,46 +316,7 @@ const cancelFriendshipRoute = createRoute({
         },
       },
     },
-    400: {
-      description: "Invalid friendshipId format",
-      content: {
-        "application/json": {
-          schema: validationErrorResponseSchema,
-        },
-      },
-    },
-    401: {
-      description: "Authentication required",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    403: {
-      description: "Only the requester can cancel a pending request",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    404: {
-      description: "Friendship not found",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
-    409: {
-      description: "Friendship is not in Pending state",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
-    },
+    ...pendingTransitionErrorResponses("Only the requester can cancel a pending request"),
   },
 });
 
@@ -460,35 +339,19 @@ const unfriendRoute = createRoute({
     },
     400: {
       description: "Invalid friendshipId format",
-      content: {
-        "application/json": {
-          schema: validationErrorResponseSchema,
-        },
-      },
+      content: jsonValidationErrorContent,
     },
     401: {
       description: "Authentication required",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
     404: {
       description: "Friendship not found",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
     409: {
       description: "Friendship is not in Accepted state",
-      content: {
-        "application/json": {
-          schema: apiErrorResponseSchema,
-        },
-      },
+      content: jsonApiErrorContent,
     },
   },
 });
@@ -501,17 +364,23 @@ function serializeMemberSummary(member: MemberSummary): z.infer<typeof memberSum
   };
 }
 
-function serializePendingFriendship(
-  view: FriendshipView<PendingFriendship>,
-): z.infer<typeof pendingFriendshipSchema> {
+function serializeFriendshipBase(view: FriendshipView) {
   return {
     id: view.friendship.id,
-    status: "pending",
     requesterId: view.friendship.requesterId,
     addresseeId: view.friendship.addresseeId,
     friend: serializeMemberSummary(view.friend),
     createdAt: view.friendship.createdAt,
     updatedAt: view.friendship.updatedAt,
+  };
+}
+
+function serializePendingFriendship(
+  view: FriendshipView<PendingFriendship>,
+): z.infer<typeof pendingFriendshipSchema> {
+  return {
+    ...serializeFriendshipBase(view),
+    status: "pending",
   };
 }
 
@@ -519,14 +388,9 @@ function serializeAcceptedFriendship(
   view: FriendshipView<AcceptedFriendship>,
 ): z.infer<typeof acceptedFriendshipSchema> {
   return {
-    id: view.friendship.id,
+    ...serializeFriendshipBase(view),
     status: "accepted",
-    requesterId: view.friendship.requesterId,
-    addresseeId: view.friendship.addresseeId,
-    friend: serializeMemberSummary(view.friend),
     acceptedAt: view.friendship.acceptedAt,
-    createdAt: view.friendship.createdAt,
-    updatedAt: view.friendship.updatedAt,
   };
 }
 
@@ -534,14 +398,9 @@ function serializeDeclinedFriendship(
   view: FriendshipView<DeclinedFriendship>,
 ): z.infer<typeof declinedFriendshipSchema> {
   return {
-    id: view.friendship.id,
+    ...serializeFriendshipBase(view),
     status: "declined",
-    requesterId: view.friendship.requesterId,
-    addresseeId: view.friendship.addresseeId,
-    friend: serializeMemberSummary(view.friend),
     declinedAt: view.friendship.declinedAt,
-    createdAt: view.friendship.createdAt,
-    updatedAt: view.friendship.updatedAt,
   };
 }
 
@@ -549,32 +408,9 @@ function serializeCancelledFriendship(
   view: FriendshipView<CancelledFriendship>,
 ): z.infer<typeof cancelledFriendshipSchema> {
   return {
-    id: view.friendship.id,
+    ...serializeFriendshipBase(view),
     status: "cancelled",
-    requesterId: view.friendship.requesterId,
-    addresseeId: view.friendship.addresseeId,
-    friend: serializeMemberSummary(view.friend),
     cancelledAt: view.friendship.cancelledAt,
-    createdAt: view.friendship.createdAt,
-    updatedAt: view.friendship.updatedAt,
-  };
-}
-
-function apiErrorBody(code: string, message: string) {
-  return {
-    error: {
-      code,
-      message,
-    },
-  };
-}
-
-function validationErrorBody(field: string, code: string) {
-  return {
-    error: {
-      code: "VALIDATION_FAILED" as const,
-      fields: [{ field, code }],
-    },
   };
 }
 
@@ -583,6 +419,7 @@ export function registerFriendshipRoutes(
   friendshipService: FriendshipService,
   sessionAuth: SessionAuth,
 ): void {
+  app.use("/api/members/by-handle/*", sessionAuth.requireAuthMiddleware);
   app.use("/api/friendships", sessionAuth.requireAuthMiddleware);
   app.use("/api/friendships/*", sessionAuth.requireAuthMiddleware);
 
@@ -598,7 +435,7 @@ export function registerFriendshipRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "INVALID_HANDLE":
-          return c.json(validationErrorBody("handle", result.error.code), 400);
+          return c.json(validationErrorBody([{ field: "handle", code: result.error.code }]), 400);
         case "MEMBER_NOT_FOUND":
           return c.json(apiErrorBody("MEMBER_NOT_FOUND", "No Member found with that handle."), 404);
       }
@@ -624,7 +461,7 @@ export function registerFriendshipRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "INVALID_HANDLE":
-          return c.json(validationErrorBody("handle", result.error.code), 400);
+          return c.json(validationErrorBody([{ field: "handle", code: result.error.code }]), 400);
         case "SELF_FRIENDSHIP_NOT_ALLOWED":
           return c.json(
             apiErrorBody(
@@ -696,7 +533,10 @@ export function registerFriendshipRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "INVALID_FRIENDSHIP_ID":
-          return c.json(validationErrorBody("friendshipId", result.error.code), 400);
+          return c.json(
+            validationErrorBody([{ field: "friendshipId", code: result.error.code }]),
+            400,
+          );
         case "FRIENDSHIP_NOT_FOUND":
           return c.json(apiErrorBody("FRIENDSHIP_NOT_FOUND", "Friendship not found."), 404);
         case "ONLY_RECIPIENT_CAN_ACCEPT":
@@ -740,7 +580,10 @@ export function registerFriendshipRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "INVALID_FRIENDSHIP_ID":
-          return c.json(validationErrorBody("friendshipId", result.error.code), 400);
+          return c.json(
+            validationErrorBody([{ field: "friendshipId", code: result.error.code }]),
+            400,
+          );
         case "FRIENDSHIP_NOT_FOUND":
           return c.json(apiErrorBody("FRIENDSHIP_NOT_FOUND", "Friendship not found."), 404);
         case "ONLY_RECIPIENT_CAN_DECLINE":
@@ -784,7 +627,10 @@ export function registerFriendshipRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "INVALID_FRIENDSHIP_ID":
-          return c.json(validationErrorBody("friendshipId", result.error.code), 400);
+          return c.json(
+            validationErrorBody([{ field: "friendshipId", code: result.error.code }]),
+            400,
+          );
         case "FRIENDSHIP_NOT_FOUND":
           return c.json(apiErrorBody("FRIENDSHIP_NOT_FOUND", "Friendship not found."), 404);
         case "ONLY_REQUESTER_CAN_CANCEL":
@@ -828,7 +674,10 @@ export function registerFriendshipRoutes(
     if (!result.ok) {
       switch (result.error.kind) {
         case "INVALID_FRIENDSHIP_ID":
-          return c.json(validationErrorBody("friendshipId", result.error.code), 400);
+          return c.json(
+            validationErrorBody([{ field: "friendshipId", code: result.error.code }]),
+            400,
+          );
         case "FRIENDSHIP_NOT_FOUND":
           return c.json(apiErrorBody("FRIENDSHIP_NOT_FOUND", "Friendship not found."), 404);
         case "NOT_ACCEPTED":

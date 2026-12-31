@@ -1,7 +1,7 @@
 import * as fc from "fast-check";
 import { describe, expect, expectTypeOf, it } from "vitest";
+import type { Result } from "../shared/result";
 import { createUtcTimestamp, type UtcTimestamp } from "../shared/time";
-import { createMemberId, generateMemberId, type Handle, type MemberId } from "./member";
 import {
   acceptFriendship,
   cancelFriendship,
@@ -14,17 +14,34 @@ import {
   isMemberInPair,
   parseHandleLookupInput,
   rerequestFriendship,
-  transitionFriendship,
   validateUnfriend,
   type AcceptedFriendship,
   type CancelledFriendship,
   type DeclinedFriendship,
   type Friendship,
-  type FriendshipEvent,
   type FriendshipId,
   type MemberPair,
   type PendingFriendship,
 } from "./friendship";
+import { createMemberId, generateMemberId, type Handle, type MemberId } from "./member";
+
+function applyTestEvent(
+  current: Friendship,
+  kind: "accept" | "decline" | "cancel" | "rerequest",
+  actorId: MemberId,
+  at: UtcTimestamp,
+): Result<Friendship, string> {
+  switch (kind) {
+    case "accept":
+      return acceptFriendship(current, actorId, at);
+    case "decline":
+      return declineFriendship(current, actorId, at);
+    case "cancel":
+      return cancelFriendship(current, actorId, at);
+    case "rerequest":
+      return rerequestFriendship(current, actorId, generateFriendshipId(), at);
+  }
+}
 
 function mustMemberId(raw: string): MemberId {
   const result = createMemberId(raw);
@@ -110,6 +127,10 @@ describe("MemberPair", () => {
     expect(getOtherMemberId(forward.value, BOB_ID)).toBe(ALICE_ID);
     expect(getOtherMemberId(forward.value, CHARLIE_ID)).toBeUndefined();
     expectTypeOf(forward.value).toEqualTypeOf<MemberPair>();
+    expectTypeOf<{
+      readonly memberLowId: MemberId;
+      readonly memberHighId: MemberId;
+    }>().not.toExtend<MemberPair>();
   });
 
   it("satisfies canonical symmetry and strict ordering across arbitrary UUID pairs", async () => {
@@ -218,13 +239,13 @@ describe("Friendship state machine", () => {
       ok: false,
       error: "ALREADY_ACCEPTED",
     });
-    expect(rerequestFriendship(accepted.value, ALICE_ID, t3)).toEqual({
+    expect(rerequestFriendship(accepted.value, ALICE_ID, generateFriendshipId(), t3)).toEqual({
       ok: false,
       error: "ALREADY_FRIENDS",
     });
   });
 
-  it("allows only the recipient to decline a Pending request and allows re-requesting later", () => {
+  it("allows only the recipient to decline a Pending request and mints a fresh FriendshipId on re-request", () => {
     const pending = makePending(ALICE_ID, BOB_ID);
 
     expect(declineFriendship(pending, ALICE_ID, t2)).toEqual({
@@ -261,39 +282,45 @@ describe("Friendship state machine", () => {
       ok: false,
       error: "NOT_PENDING",
     });
+    expect(validateUnfriend(declined.value, ALICE_ID)).toEqual({
+      ok: false,
+      error: "NOT_ACCEPTED",
+    });
 
-    // Original sender can re-request later
-    const rerequestedByAlice = rerequestFriendship(declined.value, ALICE_ID, t3);
+    // Original sender can re-request later with a fresh FriendshipId and createdAt
+    const aliceRetryId = generateFriendshipId();
+    const rerequestedByAlice = rerequestFriendship(declined.value, ALICE_ID, aliceRetryId, t3);
     expect(rerequestedByAlice).toEqual({
       ok: true,
       value: {
         status: "pending",
-        id: pending.id,
+        id: aliceRetryId,
         pair: { memberLowId: ALICE_ID, memberHighId: BOB_ID },
         requesterId: ALICE_ID,
         addresseeId: BOB_ID,
-        createdAt: t1,
+        createdAt: t3,
         updatedAt: t3,
       },
     });
 
     // Decliner can also initiate a request later, reversing requester/addressee while keeping canonical pair
-    const rerequestedByBob = rerequestFriendship(declined.value, BOB_ID, t4);
+    const bobRetryId = generateFriendshipId();
+    const rerequestedByBob = rerequestFriendship(declined.value, BOB_ID, bobRetryId, t4);
     expect(rerequestedByBob).toEqual({
       ok: true,
       value: {
         status: "pending",
-        id: pending.id,
+        id: bobRetryId,
         pair: { memberLowId: ALICE_ID, memberHighId: BOB_ID },
         requesterId: BOB_ID,
         addresseeId: ALICE_ID,
-        createdAt: t1,
+        createdAt: t4,
         updatedAt: t4,
       },
     });
   });
 
-  it("allows only the requester to cancel a Pending request and allows re-requesting afterwards", () => {
+  it("allows only the requester to cancel a Pending request and mints a fresh FriendshipId on re-request", () => {
     const pending = makePending(BOB_ID, ALICE_ID);
 
     expect(cancelFriendship(pending, ALICE_ID, t2)).toEqual({
@@ -322,17 +349,22 @@ describe("Friendship state machine", () => {
 
     if (!cancelled.ok) return;
     expectTypeOf(cancelled.value).toEqualTypeOf<CancelledFriendship>();
+    expect(validateUnfriend(cancelled.value, BOB_ID)).toEqual({
+      ok: false,
+      error: "NOT_ACCEPTED",
+    });
 
-    const reopened = rerequestFriendship(cancelled.value, ALICE_ID, t3);
+    const nextId = generateFriendshipId();
+    const reopened = rerequestFriendship(cancelled.value, ALICE_ID, nextId, t3);
     expect(reopened).toEqual({
       ok: true,
       value: {
         status: "pending",
-        id: pending.id,
+        id: nextId,
         pair: { memberLowId: ALICE_ID, memberHighId: BOB_ID },
         requesterId: ALICE_ID,
         addresseeId: BOB_ID,
-        createdAt: t1,
+        createdAt: t3,
         updatedAt: t3,
       },
     });
@@ -341,15 +373,15 @@ describe("Friendship state machine", () => {
   it("distinguishes outgoing vs incoming duplicate Pending requests", () => {
     const pending = makePending(ALICE_ID, BOB_ID);
 
-    expect(rerequestFriendship(pending, ALICE_ID, t2)).toEqual({
+    expect(rerequestFriendship(pending, ALICE_ID, generateFriendshipId(), t2)).toEqual({
       ok: false,
       error: "ALREADY_PENDING",
     });
-    expect(rerequestFriendship(pending, BOB_ID, t2)).toEqual({
+    expect(rerequestFriendship(pending, BOB_ID, generateFriendshipId(), t2)).toEqual({
       ok: false,
       error: "INCOMING_REQUEST_ALREADY_PENDING",
     });
-    expect(rerequestFriendship(pending, CHARLIE_ID, t2)).toEqual({
+    expect(rerequestFriendship(pending, CHARLIE_ID, generateFriendshipId(), t2)).toEqual({
       ok: false,
       error: "NOT_A_PARTICIPANT",
     });
@@ -397,9 +429,10 @@ describe("Friendship state machine", () => {
         let current: Friendship = initial;
         for (const [index, [kind, actorId]] of rawEvents.entries()) {
           const at = mustTimestamp(`2026-05-01T10:${String(index).padStart(2, "0")}:00.000Z`);
-          const event: FriendshipEvent = { kind, actorId, at };
           const prevStatus = current.status;
-          const result = transitionFriendship(current, event);
+          const prevId = current.id;
+
+          const result = applyTestEvent(current, kind, actorId, at);
 
           if (actorId === CHARLIE_ID) {
             expect(result).toEqual({ ok: false, error: "NOT_A_PARTICIPANT" });
@@ -413,12 +446,15 @@ describe("Friendship state machine", () => {
 
           if (result.ok) {
             current = result.value;
-            // Canonical pair and participant invariants always hold
             expect(current.pair).toEqual({ memberLowId: ALICE_ID, memberHighId: BOB_ID });
             expect(current.requesterId).not.toBe(current.addresseeId);
             expect(isMemberInPair(current.pair, current.requesterId)).toBe(true);
             expect(isMemberInPair(current.pair, current.addresseeId)).toBe(true);
-            expect(current.id).toBe(initial.id);
+            if (kind === "rerequest") {
+              expect(current.id).not.toBe(prevId);
+            } else {
+              expect(current.id).toBe(prevId);
+            }
           }
         }
       }),

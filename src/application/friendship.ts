@@ -103,6 +103,7 @@ export type FriendshipServiceDeps = {
   readonly db: DatabaseClient;
   readonly clock: Clock;
   readonly onUnfriendCleanup?: readonly UnfriendCleanupHook[];
+  readonly onAfterCommitError?: (error: unknown) => void;
 };
 
 export type FriendshipService = {
@@ -133,6 +134,8 @@ export type FriendshipService = {
 };
 
 type FriendshipRow = typeof friendships.$inferSelect;
+
+const MAX_PAIR_INSERT_ATTEMPTS = 2;
 
 function dateToUtcTimestamp(date: Date, columnName: string): UtcTimestamp {
   const parsed = utcTimestampFromEpochMs(date.getTime());
@@ -254,7 +257,57 @@ async function fetchMemberSummaryInTx(
   return hydrateMemberSummary(row);
 }
 
+function persistenceColumnsForFriendship(next: Friendship): {
+  readonly status: Friendship["status"];
+  readonly acceptedAt: Date | null;
+  readonly declinedAt: Date | null;
+  readonly cancelledAt: Date | null;
+  readonly updatedAt: Date;
+} {
+  const updatedAt = new Date(toEpochMs(next.updatedAt));
+  switch (next.status) {
+    case "pending":
+      return {
+        status: "pending",
+        acceptedAt: null,
+        declinedAt: null,
+        cancelledAt: null,
+        updatedAt,
+      };
+    case "accepted":
+      return {
+        status: "accepted",
+        acceptedAt: new Date(toEpochMs(next.acceptedAt)),
+        declinedAt: null,
+        cancelledAt: null,
+        updatedAt,
+      };
+    case "declined":
+      return {
+        status: "declined",
+        acceptedAt: null,
+        declinedAt: new Date(toEpochMs(next.declinedAt)),
+        cancelledAt: null,
+        updatedAt,
+      };
+    case "cancelled":
+      return {
+        status: "cancelled",
+        acceptedAt: null,
+        declinedAt: null,
+        cancelledAt: new Date(toEpochMs(next.cancelledAt)),
+        updatedAt,
+      };
+  }
+}
+
 export function createFriendshipService(deps: FriendshipServiceDeps): FriendshipService {
+  const reportAfterCommitError =
+    deps.onAfterCommitError ??
+    ((error: unknown) => {
+      console.error("Best-effort afterCommit unfriend cleanup failed:", error);
+    });
+
   async function findMemberSummaryByHandle(handle: Handle): Promise<MemberSummary | undefined> {
     const rows = await deps.db.db
       .select({
@@ -268,6 +321,51 @@ export function createFriendshipService(deps: FriendshipServiceDeps): Friendship
 
     const row = rows[0];
     return row === undefined ? undefined : hydrateMemberSummary(row);
+  }
+
+  async function runPendingTransition<TNext extends Friendship, TError>(params: {
+    readonly rawFriendshipId: string;
+    readonly invalidIdError: (code: FriendshipIdError) => TError;
+    readonly notFoundError: () => TError;
+    readonly apply: (current: Friendship, now: UtcTimestamp) => Result<TNext, TError>;
+    readonly otherParticipantId: (next: TNext) => MemberId;
+  }): Promise<Result<FriendshipView<TNext>, TError>> {
+    const idResult = createFriendshipId(params.rawFriendshipId);
+    if (!idResult.ok) {
+      return err(params.invalidIdError(idResult.error));
+    }
+
+    const now = deps.clock.now();
+
+    return deps.db.db.transaction(async (tx) => {
+      const rows = await tx
+        .select()
+        .from(friendships)
+        .where(eq(friendships.id, idResult.value))
+        .for("update")
+        .limit(1);
+
+      const row = rows[0];
+      if (row === undefined) {
+        return err(params.notFoundError());
+      }
+
+      const transitioned = params.apply(hydrateFriendship(row), now);
+      if (!transitioned.ok) {
+        return transitioned;
+      }
+
+      await tx
+        .update(friendships)
+        .set(persistenceColumnsForFriendship(transitioned.value))
+        .where(eq(friendships.id, transitioned.value.id));
+
+      const friend = await fetchMemberSummaryInTx(
+        tx,
+        params.otherParticipantId(transitioned.value),
+      );
+      return ok({ friendship: transitioned.value, friend });
+    });
   }
 
   return {
@@ -309,118 +407,101 @@ export function createFriendshipService(deps: FriendshipServiceDeps): Friendship
       const now = deps.clock.now();
       const nowDate = new Date(toEpochMs(now));
 
-      try {
-        return await deps.db.db.transaction(async (tx) => {
-          const existingRows = await tx
-            .select()
-            .from(friendships)
-            .where(
-              and(
-                eq(friendships.memberLowId, pair.memberLowId),
-                eq(friendships.memberHighId, pair.memberHighId),
-              ),
-            )
-            .for("update")
-            .limit(1);
+      for (let attempt = 0; attempt < MAX_PAIR_INSERT_ATTEMPTS; attempt += 1) {
+        try {
+          return await deps.db.db.transaction(async (tx) => {
+            const existingRows = await tx
+              .select()
+              .from(friendships)
+              .where(
+                and(
+                  eq(friendships.memberLowId, pair.memberLowId),
+                  eq(friendships.memberHighId, pair.memberHighId),
+                ),
+              )
+              .for("update")
+              .limit(1);
 
-          const existingRow = existingRows[0];
-          if (existingRow !== undefined) {
-            const existing = hydrateFriendship(existingRow);
-            const next = rerequestFriendship(existing, actorId, now);
-            if (!next.ok) {
-              switch (next.error) {
-                case "ALREADY_PENDING":
-                  return err({ kind: "ALREADY_PENDING" });
-                case "INCOMING_REQUEST_ALREADY_PENDING":
-                  return err({ kind: "INCOMING_REQUEST_ALREADY_PENDING" });
-                case "ALREADY_FRIENDS":
-                  return err({ kind: "ALREADY_FRIENDS" });
-                case "NOT_A_PARTICIPANT":
-                  throw new Error(`Actor ${actorId} missing from canonical pair ${existing.id}`);
+            const existingRow = existingRows[0];
+            if (existingRow !== undefined) {
+              const existing = hydrateFriendship(existingRow);
+              const next = rerequestFriendship(existing, actorId, generateFriendshipId(), now);
+              if (!next.ok) {
+                switch (next.error) {
+                  case "ALREADY_PENDING":
+                    return err({ kind: "ALREADY_PENDING" });
+                  case "INCOMING_REQUEST_ALREADY_PENDING":
+                    return err({ kind: "INCOMING_REQUEST_ALREADY_PENDING" });
+                  case "ALREADY_FRIENDS":
+                    return err({ kind: "ALREADY_FRIENDS" });
+                  case "NOT_A_PARTICIPANT":
+                    throw new Error(`Actor ${actorId} missing from canonical pair ${existing.id}`);
+                }
               }
-            }
 
-            await tx
-              .update(friendships)
-              .set({
+              // Replace the terminal declined/cancelled row with a fresh FriendshipId inside the
+              // same transaction so stale action requests referencing the old ID fail with 404.
+              await tx.delete(friendships).where(eq(friendships.id, existing.id));
+              await tx.insert(friendships).values({
+                id: next.value.id,
+                memberLowId: next.value.pair.memberLowId,
+                memberHighId: next.value.pair.memberHighId,
                 requesterId: next.value.requesterId,
                 status: next.value.status,
                 acceptedAt: null,
                 declinedAt: null,
                 cancelledAt: null,
+                createdAt: nowDate,
                 updatedAt: nowDate,
-              })
-              .where(eq(friendships.id, next.value.id));
+              });
+
+              return ok({
+                friendship: next.value,
+                friend: target,
+              });
+            }
+
+            const created = createPendingFriendship({
+              id: generateFriendshipId(),
+              requesterId: actorId,
+              addresseeId: target.id,
+              now,
+            });
+            if (!created.ok) {
+              return err({ kind: "SELF_FRIENDSHIP_NOT_ALLOWED" });
+            }
+
+            await tx.insert(friendships).values({
+              id: created.value.id,
+              memberLowId: created.value.pair.memberLowId,
+              memberHighId: created.value.pair.memberHighId,
+              requesterId: created.value.requesterId,
+              status: created.value.status,
+              acceptedAt: null,
+              declinedAt: null,
+              cancelledAt: null,
+              createdAt: nowDate,
+              updatedAt: nowDate,
+            });
 
             return ok({
-              friendship: next.value,
+              friendship: created.value,
               friend: target,
             });
+          });
+        } catch (cause) {
+          const constraint = extractPgUniqueConstraint(cause);
+          if (
+            constraint === "friendships_member_pair_unique" &&
+            attempt + 1 < MAX_PAIR_INSERT_ATTEMPTS
+          ) {
+            continue;
           }
-
-          const created = createPendingFriendship({
-            id: generateFriendshipId(),
-            requesterId: actorId,
-            addresseeId: target.id,
-            now,
-          });
-          if (!created.ok) {
-            return err({ kind: "SELF_FRIENDSHIP_NOT_ALLOWED" });
-          }
-
-          await tx.insert(friendships).values({
-            id: created.value.id,
-            memberLowId: created.value.pair.memberLowId,
-            memberHighId: created.value.pair.memberHighId,
-            requesterId: created.value.requesterId,
-            status: created.value.status,
-            acceptedAt: null,
-            declinedAt: null,
-            cancelledAt: null,
-            createdAt: nowDate,
-            updatedAt: nowDate,
-          });
-
-          return ok({
-            friendship: created.value,
-            friend: target,
-          });
-        });
-      } catch (cause) {
-        const constraint = extractPgUniqueConstraint(cause);
-        if (constraint !== "friendships_member_pair_unique") {
           throw cause;
         }
-
-        const winningRows = await deps.db.db
-          .select()
-          .from(friendships)
-          .where(
-            and(
-              eq(friendships.memberLowId, pair.memberLowId),
-              eq(friendships.memberHighId, pair.memberHighId),
-            ),
-          )
-          .limit(1);
-
-        const winningRow = winningRows[0];
-        if (winningRow !== undefined) {
-          const winning = hydrateFriendship(winningRow);
-          switch (winning.status) {
-            case "accepted":
-              return err({ kind: "ALREADY_FRIENDS" });
-            case "pending":
-              return winning.requesterId === actorId
-                ? err({ kind: "ALREADY_PENDING" })
-                : err({ kind: "INCOMING_REQUEST_ALREADY_PENDING" });
-            case "declined":
-            case "cancelled":
-              return err({ kind: "ALREADY_PENDING" });
-          }
-        }
-
-        return err({ kind: "ALREADY_PENDING" });
       }
+
+      throw new Error("Exhausted friendship request attempts");
     },
 
     async listFriendships(actorId: MemberId): Promise<FriendshipLists> {
@@ -505,192 +586,87 @@ export function createFriendshipService(deps: FriendshipServiceDeps): Friendship
       };
     },
 
-    async acceptRequest(
+    acceptRequest(
       actorId: MemberId,
       rawFriendshipId: string,
     ): Promise<Result<FriendshipView<AcceptedFriendship>, AcceptFriendshipRequestError>> {
-      const idResult = createFriendshipId(rawFriendshipId);
-      if (!idResult.ok) {
-        return err({ kind: "INVALID_FRIENDSHIP_ID", code: idResult.error });
-      }
-
-      const now = deps.clock.now();
-      const nowDate = new Date(toEpochMs(now));
-
-      return deps.db.db.transaction(async (tx) => {
-        const rows = await tx
-          .select()
-          .from(friendships)
-          .where(eq(friendships.id, idResult.value))
-          .for("update")
-          .limit(1);
-
-        const row = rows[0];
-        if (row === undefined) {
-          return err({ kind: "FRIENDSHIP_NOT_FOUND" });
-        }
-
-        const current = hydrateFriendship(row);
-        const transitioned = acceptFriendship(current, actorId, now);
-        if (!transitioned.ok) {
-          switch (transitioned.error) {
-            case "NOT_A_PARTICIPANT":
-              return err({ kind: "FRIENDSHIP_NOT_FOUND" });
-            case "ONLY_RECIPIENT_CAN_ACCEPT":
-              return err({ kind: "ONLY_RECIPIENT_CAN_ACCEPT" });
-            case "ALREADY_ACCEPTED":
-              return err({ kind: "ALREADY_ACCEPTED" });
-            case "NOT_PENDING":
-              return err({ kind: "NOT_PENDING" });
+      return runPendingTransition<AcceptedFriendship, AcceptFriendshipRequestError>({
+        rawFriendshipId,
+        invalidIdError: (code) => ({ kind: "INVALID_FRIENDSHIP_ID", code }),
+        notFoundError: () => ({ kind: "FRIENDSHIP_NOT_FOUND" }),
+        otherParticipantId: (accepted) => accepted.requesterId,
+        apply: (current, now) => {
+          const result = acceptFriendship(current, actorId, now);
+          if (!result.ok) {
+            switch (result.error) {
+              case "NOT_A_PARTICIPANT":
+                return err({ kind: "FRIENDSHIP_NOT_FOUND" });
+              case "ONLY_RECIPIENT_CAN_ACCEPT":
+                return err({ kind: "ONLY_RECIPIENT_CAN_ACCEPT" });
+              case "ALREADY_ACCEPTED":
+                return err({ kind: "ALREADY_ACCEPTED" });
+              case "NOT_PENDING":
+                return err({ kind: "NOT_PENDING" });
+            }
           }
-        }
-
-        await tx
-          .update(friendships)
-          .set({
-            status: transitioned.value.status,
-            acceptedAt: nowDate,
-            declinedAt: null,
-            cancelledAt: null,
-            updatedAt: nowDate,
-          })
-          .where(eq(friendships.id, transitioned.value.id));
-
-        const otherId = getOtherMemberId(transitioned.value.pair, actorId);
-        if (otherId === undefined) {
-          throw new Error(
-            `Accepted friendship missing other participant: ${transitioned.value.id}`,
-          );
-        }
-        const friend = await fetchMemberSummaryInTx(tx, otherId);
-
-        return ok({ friendship: transitioned.value, friend });
+          return result;
+        },
       });
     },
 
-    async declineRequest(
+    declineRequest(
       actorId: MemberId,
       rawFriendshipId: string,
     ): Promise<Result<FriendshipView<DeclinedFriendship>, DeclineFriendshipRequestError>> {
-      const idResult = createFriendshipId(rawFriendshipId);
-      if (!idResult.ok) {
-        return err({ kind: "INVALID_FRIENDSHIP_ID", code: idResult.error });
-      }
-
-      const now = deps.clock.now();
-      const nowDate = new Date(toEpochMs(now));
-
-      return deps.db.db.transaction(async (tx) => {
-        const rows = await tx
-          .select()
-          .from(friendships)
-          .where(eq(friendships.id, idResult.value))
-          .for("update")
-          .limit(1);
-
-        const row = rows[0];
-        if (row === undefined) {
-          return err({ kind: "FRIENDSHIP_NOT_FOUND" });
-        }
-
-        const current = hydrateFriendship(row);
-        const transitioned = declineFriendship(current, actorId, now);
-        if (!transitioned.ok) {
-          switch (transitioned.error) {
-            case "NOT_A_PARTICIPANT":
-              return err({ kind: "FRIENDSHIP_NOT_FOUND" });
-            case "ONLY_RECIPIENT_CAN_DECLINE":
-              return err({ kind: "ONLY_RECIPIENT_CAN_DECLINE" });
-            case "ALREADY_ACCEPTED":
-              return err({ kind: "ALREADY_ACCEPTED" });
-            case "NOT_PENDING":
-              return err({ kind: "NOT_PENDING" });
+      return runPendingTransition<DeclinedFriendship, DeclineFriendshipRequestError>({
+        rawFriendshipId,
+        invalidIdError: (code) => ({ kind: "INVALID_FRIENDSHIP_ID", code }),
+        notFoundError: () => ({ kind: "FRIENDSHIP_NOT_FOUND" }),
+        otherParticipantId: (declined) => declined.requesterId,
+        apply: (current, now) => {
+          const result = declineFriendship(current, actorId, now);
+          if (!result.ok) {
+            switch (result.error) {
+              case "NOT_A_PARTICIPANT":
+                return err({ kind: "FRIENDSHIP_NOT_FOUND" });
+              case "ONLY_RECIPIENT_CAN_DECLINE":
+                return err({ kind: "ONLY_RECIPIENT_CAN_DECLINE" });
+              case "ALREADY_ACCEPTED":
+                return err({ kind: "ALREADY_ACCEPTED" });
+              case "NOT_PENDING":
+                return err({ kind: "NOT_PENDING" });
+            }
           }
-        }
-
-        await tx
-          .update(friendships)
-          .set({
-            status: transitioned.value.status,
-            acceptedAt: null,
-            declinedAt: nowDate,
-            cancelledAt: null,
-            updatedAt: nowDate,
-          })
-          .where(eq(friendships.id, transitioned.value.id));
-
-        const otherId = getOtherMemberId(transitioned.value.pair, actorId);
-        if (otherId === undefined) {
-          throw new Error(
-            `Declined friendship missing other participant: ${transitioned.value.id}`,
-          );
-        }
-        const friend = await fetchMemberSummaryInTx(tx, otherId);
-
-        return ok({ friendship: transitioned.value, friend });
+          return result;
+        },
       });
     },
 
-    async cancelRequest(
+    cancelRequest(
       actorId: MemberId,
       rawFriendshipId: string,
     ): Promise<Result<FriendshipView<CancelledFriendship>, CancelFriendshipRequestError>> {
-      const idResult = createFriendshipId(rawFriendshipId);
-      if (!idResult.ok) {
-        return err({ kind: "INVALID_FRIENDSHIP_ID", code: idResult.error });
-      }
-
-      const now = deps.clock.now();
-      const nowDate = new Date(toEpochMs(now));
-
-      return deps.db.db.transaction(async (tx) => {
-        const rows = await tx
-          .select()
-          .from(friendships)
-          .where(eq(friendships.id, idResult.value))
-          .for("update")
-          .limit(1);
-
-        const row = rows[0];
-        if (row === undefined) {
-          return err({ kind: "FRIENDSHIP_NOT_FOUND" });
-        }
-
-        const current = hydrateFriendship(row);
-        const transitioned = cancelFriendship(current, actorId, now);
-        if (!transitioned.ok) {
-          switch (transitioned.error) {
-            case "NOT_A_PARTICIPANT":
-              return err({ kind: "FRIENDSHIP_NOT_FOUND" });
-            case "ONLY_REQUESTER_CAN_CANCEL":
-              return err({ kind: "ONLY_REQUESTER_CAN_CANCEL" });
-            case "ALREADY_ACCEPTED":
-              return err({ kind: "ALREADY_ACCEPTED" });
-            case "NOT_PENDING":
-              return err({ kind: "NOT_PENDING" });
+      return runPendingTransition<CancelledFriendship, CancelFriendshipRequestError>({
+        rawFriendshipId,
+        invalidIdError: (code) => ({ kind: "INVALID_FRIENDSHIP_ID", code }),
+        notFoundError: () => ({ kind: "FRIENDSHIP_NOT_FOUND" }),
+        otherParticipantId: (cancelled) => cancelled.addresseeId,
+        apply: (current, now) => {
+          const result = cancelFriendship(current, actorId, now);
+          if (!result.ok) {
+            switch (result.error) {
+              case "NOT_A_PARTICIPANT":
+                return err({ kind: "FRIENDSHIP_NOT_FOUND" });
+              case "ONLY_REQUESTER_CAN_CANCEL":
+                return err({ kind: "ONLY_REQUESTER_CAN_CANCEL" });
+              case "ALREADY_ACCEPTED":
+                return err({ kind: "ALREADY_ACCEPTED" });
+              case "NOT_PENDING":
+                return err({ kind: "NOT_PENDING" });
+            }
           }
-        }
-
-        await tx
-          .update(friendships)
-          .set({
-            status: transitioned.value.status,
-            acceptedAt: null,
-            declinedAt: null,
-            cancelledAt: nowDate,
-            updatedAt: nowDate,
-          })
-          .where(eq(friendships.id, transitioned.value.id));
-
-        const otherId = getOtherMemberId(transitioned.value.pair, actorId);
-        if (otherId === undefined) {
-          throw new Error(
-            `Cancelled friendship missing other participant: ${transitioned.value.id}`,
-          );
-        }
-        const friend = await fetchMemberSummaryInTx(tx, otherId);
-
-        return ok({ friendship: transitioned.value, friend });
+          return result;
+        },
       });
     },
 
@@ -750,11 +726,16 @@ export function createFriendshipService(deps: FriendshipServiceDeps): Friendship
       }
 
       if (outcome.value.afterCommitCallbacks.length > 0) {
-        await Promise.allSettled(
+        const settled = await Promise.allSettled(
           outcome.value.afterCommitCallbacks.map(async (callback) => {
             await callback();
           }),
         );
+        for (const entry of settled) {
+          if (entry.status === "rejected") {
+            reportAfterCommitError(entry.reason);
+          }
+        }
       }
 
       return ok(outcome.value.friendshipId);

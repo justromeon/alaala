@@ -6,7 +6,7 @@ function getStringProperty(value: unknown, key: string): string | undefined {
   return typeof prop === "string" ? prop : undefined;
 }
 
-export function extractPgErrorConstraint(error: unknown, pgCode: string): string | undefined {
+function extractPgErrorConstraint(error: unknown, pgCode: string): string | undefined {
   const directCode = getStringProperty(error, "code");
   if (directCode === pgCode) {
     return getStringProperty(error, "constraint");

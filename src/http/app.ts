@@ -19,6 +19,7 @@ export type AppAdapters = {
   readonly imageStore: ImageStore;
   readonly appBaseUrl?: string;
   readonly onUnfriendCleanup?: readonly UnfriendCleanupHook[];
+  readonly onUnfriendAfterCommitError?: (error: unknown) => void;
 };
 
 const healthyResponseSchema = z
@@ -81,6 +82,9 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     clock: adapters.clock,
     ...(adapters.onUnfriendCleanup !== undefined
       ? { onUnfriendCleanup: adapters.onUnfriendCleanup }
+      : {}),
+    ...(adapters.onUnfriendAfterCommitError !== undefined
+      ? { onAfterCommitError: adapters.onUnfriendAfterCommitError }
       : {}),
   });
 

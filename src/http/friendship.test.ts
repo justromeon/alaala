@@ -30,6 +30,7 @@ function buildHarness(
   options: {
     readonly isoNow?: string;
     readonly onUnfriendCleanup?: AppAdapters["onUnfriendCleanup"];
+    readonly onUnfriendAfterCommitError?: AppAdapters["onUnfriendAfterCommitError"];
   } = {},
 ): {
   readonly app: ReturnType<typeof createApp>;
@@ -44,6 +45,9 @@ function buildHarness(
     appBaseUrl: "https://alaala.test",
     ...(options.onUnfriendCleanup !== undefined
       ? { onUnfriendCleanup: options.onUnfriendCleanup }
+      : {}),
+    ...(options.onUnfriendAfterCommitError !== undefined
+      ? { onUnfriendAfterCommitError: options.onUnfriendAfterCommitError }
       : {}),
   });
   return { app, clock };
@@ -225,6 +229,20 @@ describe("Mutual friendships and @handle discovery", () => {
 
       const listRes = await app.request("/api/friendships");
       expect(listRes.status).toBe(401);
+
+      const acceptRes = await app.request("/api/friendships/not-a-uuid/accept", { method: "POST" });
+      expect(acceptRes.status).toBe(401);
+
+      const declineRes = await app.request("/api/friendships/not-a-uuid/decline", {
+        method: "POST",
+      });
+      expect(declineRes.status).toBe(401);
+
+      const cancelRes = await app.request("/api/friendships/not-a-uuid/cancel", { method: "POST" });
+      expect(cancelRes.status).toBe(401);
+
+      const deleteRes = await app.request("/api/friendships/not-a-uuid", { method: "DELETE" });
+      expect(deleteRes.status).toBe(401);
     });
 
     it("creates a Pending request by exact @handle, lists incoming/outgoing requests, and rejects self-friending or duplicates", async () => {
@@ -489,6 +507,15 @@ describe("Mutual friendships and @handle discovery", () => {
         error: { code: "ALREADY_ACCEPTED" },
       });
 
+      const declineAccepted = await app.request(`/api/friendships/${friendshipId}/decline`, {
+        method: "POST",
+        headers: { cookie: bob.cookie },
+      });
+      expect(declineAccepted.status).toBe(409);
+      expect(await declineAccepted.json()).toMatchObject({
+        error: { code: "ALREADY_ACCEPTED" },
+      });
+
       const cancelAccepted = await app.request(`/api/friendships/${friendshipId}/cancel`, {
         method: "POST",
         headers: { cookie: alice.cookie },
@@ -633,7 +660,34 @@ describe("Mutual friendships and @handle discovery", () => {
         error: { code: "NOT_PENDING" },
       });
 
-      // Alice re-requests later -> succeeds cleanly and transitions back to pending
+      const declineDeclined = await app.request(`/api/friendships/${friendshipId}/decline`, {
+        method: "POST",
+        headers: { cookie: bob.cookie },
+      });
+      expect(declineDeclined.status).toBe(409);
+      expect(await declineDeclined.json()).toMatchObject({
+        error: { code: "NOT_PENDING" },
+      });
+
+      const cancelDeclined = await app.request(`/api/friendships/${friendshipId}/cancel`, {
+        method: "POST",
+        headers: { cookie: alice.cookie },
+      });
+      expect(cancelDeclined.status).toBe(409);
+      expect(await cancelDeclined.json()).toMatchObject({
+        error: { code: "NOT_PENDING" },
+      });
+
+      const deleteDeclined = await app.request(`/api/friendships/${friendshipId}`, {
+        method: "DELETE",
+        headers: { cookie: alice.cookie },
+      });
+      expect(deleteDeclined.status).toBe(409);
+      expect(await deleteDeclined.json()).toMatchObject({
+        error: { code: "NOT_ACCEPTED" },
+      });
+
+      // Alice re-requests later -> succeeds cleanly with a fresh friendshipId and fresh createdAt
       clock.set(mustTimestamp("2026-05-01T09:20:00.000Z"));
       const rereqRes = await app.request("/api/friendships/requests", {
         method: "POST",
@@ -641,39 +695,68 @@ describe("Mutual friendships and @handle discovery", () => {
         body: JSON.stringify({ handle: "bob_02" }),
       });
       expect(rereqRes.status).toBe(201);
-      expect(await rereqRes.json()).toEqual({
+      const rereqBody = await rereqRes.json();
+      const secondFriendshipId = extractFriendshipId(rereqBody);
+      expect(secondFriendshipId).not.toBe(friendshipId);
+      expect(rereqBody).toEqual({
         friendship: {
-          id: friendshipId,
+          id: secondFriendshipId,
           status: "pending",
           requesterId: alice.id,
           addresseeId: bob.id,
           friend: { id: bob.id, handle: "bob_02", displayName: "Bob Santos" },
-          createdAt: "2026-05-01T09:00:00.000Z",
+          createdAt: "2026-05-01T09:20:00.000Z",
           updatedAt: "2026-05-01T09:20:00.000Z",
         },
       });
 
+      // A stale action against the old declined friendshipId fails cleanly instead of mutating the new request
+      const staleDecline = await app.request(`/api/friendships/${friendshipId}/decline`, {
+        method: "POST",
+        headers: { cookie: bob.cookie },
+      });
+      expect(staleDecline.status).toBe(404);
+      expect(await staleDecline.json()).toMatchObject({
+        error: { code: "FRIENDSHIP_NOT_FOUND" },
+      });
+
       // Alice cancels her outgoing request
       clock.set(mustTimestamp("2026-05-01T09:25:00.000Z"));
-      const cancelRes = await app.request(`/api/friendships/${friendshipId}/cancel`, {
+      const cancelRes = await app.request(`/api/friendships/${secondFriendshipId}/cancel`, {
         method: "POST",
         headers: { cookie: alice.cookie },
       });
       expect(cancelRes.status).toBe(200);
       expect(await cancelRes.json()).toEqual({
         friendship: {
-          id: friendshipId,
+          id: secondFriendshipId,
           status: "cancelled",
           requesterId: alice.id,
           addresseeId: bob.id,
           friend: { id: bob.id, handle: "bob_02", displayName: "Bob Santos" },
           cancelledAt: "2026-05-01T09:25:00.000Z",
-          createdAt: "2026-05-01T09:00:00.000Z",
+          createdAt: "2026-05-01T09:20:00.000Z",
           updatedAt: "2026-05-01T09:25:00.000Z",
         },
       });
 
-      // Bob can now request Alice cleanly after cancellation
+      // Invalid transitions on a cancelled request fail cleanly
+      for (const action of ["accept", "decline", "cancel"] as const) {
+        const res = await app.request(`/api/friendships/${secondFriendshipId}/${action}`, {
+          method: "POST",
+          headers: { cookie: action === "cancel" ? alice.cookie : bob.cookie },
+        });
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({ error: { code: "NOT_PENDING" } });
+      }
+      const deleteCancelled = await app.request(`/api/friendships/${secondFriendshipId}`, {
+        method: "DELETE",
+        headers: { cookie: alice.cookie },
+      });
+      expect(deleteCancelled.status).toBe(409);
+      expect(await deleteCancelled.json()).toMatchObject({ error: { code: "NOT_ACCEPTED" } });
+
+      // Bob can now request Alice cleanly after cancellation with a fresh friendshipId
       clock.set(mustTimestamp("2026-05-01T09:30:00.000Z"));
       const bobReqRes = await app.request("/api/friendships/requests", {
         method: "POST",
@@ -681,14 +764,17 @@ describe("Mutual friendships and @handle discovery", () => {
         body: JSON.stringify({ handle: "alice_01" }),
       });
       expect(bobReqRes.status).toBe(201);
-      expect(await bobReqRes.json()).toEqual({
+      const bobReqBody = await bobReqRes.json();
+      const thirdFriendshipId = extractFriendshipId(bobReqBody);
+      expect(thirdFriendshipId).not.toBe(secondFriendshipId);
+      expect(bobReqBody).toEqual({
         friendship: {
-          id: friendshipId,
+          id: thirdFriendshipId,
           status: "pending",
           requesterId: bob.id,
           addresseeId: alice.id,
           friend: { id: alice.id, handle: "alice_01", displayName: "Alice Reyes" },
-          createdAt: "2026-05-01T09:00:00.000Z",
+          createdAt: "2026-05-01T09:30:00.000Z",
           updatedAt: "2026-05-01T09:30:00.000Z",
         },
       });
@@ -853,9 +939,13 @@ describe("Mutual friendships and @handle discovery", () => {
     it("executes downstream cleanup hooks atomically inside the unfriend transaction, rolls back on hook failure, and runs afterCommit best-effort", async () => {
       let shouldFailHook = true;
       const hookInvocations: string[] = [];
+      const afterCommitErrors: unknown[] = [];
       let afterCommitCalls = 0;
 
       const { app } = buildHarness(testDb, {
+        onUnfriendAfterCommitError: (error) => {
+          afterCommitErrors.push(error);
+        },
         onUnfriendCleanup: [
           async (tx, friendship) => {
             await tx.execute(sql`SELECT 1`);
@@ -910,6 +1000,7 @@ describe("Mutual friendships and @handle discovery", () => {
       expect(failedUnfriend.status).toBe(500);
       expect(hookInvocations).toEqual([friendshipId]);
       expect(afterCommitCalls).toBe(0);
+      expect(afterCommitErrors).toHaveLength(0);
 
       // Friendship is still Accepted after rollback
       const aliceListAfterRollback = await app.request("/api/friendships", {
@@ -919,7 +1010,7 @@ describe("Mutual friendships and @handle discovery", () => {
         accepted: [{ id: friendshipId, status: "accepted" }],
       });
 
-      // When hook succeeds, transaction commits and afterCommit runs best-effort without breaking 200
+      // When hook succeeds, transaction commits, afterCommit runs best-effort, and errors are reported
       shouldFailHook = false;
       const succeededUnfriend = await app.request(`/api/friendships/${friendshipId}`, {
         method: "DELETE",
@@ -928,6 +1019,8 @@ describe("Mutual friendships and @handle discovery", () => {
       expect(succeededUnfriend.status).toBe(200);
       expect(hookInvocations).toEqual([friendshipId, friendshipId]);
       expect(afterCommitCalls).toBe(1);
+      expect(afterCommitErrors).toHaveLength(1);
+      expect(afterCommitErrors[0]).toBeInstanceOf(Error);
 
       // Friendship is gone after commit
       const aliceListAfterCommit = await app.request("/api/friendships", {

@@ -5,6 +5,12 @@ import { SESSION_TTL_SECONDS, type MemberAuthService } from "../application/memb
 import type { Member } from "../domain/member";
 import { escapeHtml } from "../shared/html";
 import { SESSION_COOKIE_NAME, type SessionAuth } from "./auth-context";
+import {
+  apiErrorBody,
+  apiErrorResponseSchema,
+  validationErrorBody,
+  validationErrorResponseSchema,
+} from "./responses";
 
 export { SESSION_COOKIE_NAME };
 
@@ -31,29 +37,6 @@ export const memberResponseSchema = z
     updatedAt: z.string(),
   })
   .openapi("Member");
-
-const fieldErrorSchema = z.object({
-  field: z.string(),
-  code: z.string(),
-});
-
-const validationErrorResponseSchema = z
-  .object({
-    error: z.object({
-      code: z.literal("VALIDATION_FAILED"),
-      fields: z.array(fieldErrorSchema),
-    }),
-  })
-  .openapi("ValidationErrorResponse");
-
-const apiErrorResponseSchema = z
-  .object({
-    error: z.object({
-      code: z.string(),
-      message: z.string(),
-    }),
-  })
-  .openapi("ApiErrorResponse");
 
 const signupRequestSchema = z
   .object({
@@ -415,24 +398,6 @@ function setSessionCookie(c: Context, token: string, cookieSecure: boolean): voi
 
 function clearSessionCookie(c: Context, cookieSecure: boolean): void {
   deleteCookie(c, SESSION_COOKIE_NAME, baseSessionCookieOptions(cookieSecure));
-}
-
-function apiErrorBody(code: string, message: string) {
-  return {
-    error: {
-      code,
-      message,
-    },
-  };
-}
-
-function validationErrorBody(fields: readonly { readonly field: string; readonly code: string }[]) {
-  return {
-    error: {
-      code: "VALIDATION_FAILED" as const,
-      fields: [...fields],
-    },
-  };
 }
 
 function renderHtmlPage(title: string, bodyContent: string): string {

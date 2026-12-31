@@ -1,28 +1,18 @@
-import { randomUUID } from "node:crypto";
-import { createBrandedTransform, createBrandedValidator, type Brand } from "../shared/brand";
+import { createBrandedTransform, type Brand } from "../shared/brand";
 import { err, ok, type Result } from "../shared/result";
 import type { UtcTimestamp } from "../shared/time";
+import { createUuidIdFactory } from "../shared/uuid-id";
 import { createHandle, type Handle, type HandleError, type MemberId } from "./member";
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type FriendshipId = Brand<string, "FriendshipId">;
 export type FriendshipIdError = "INVALID_FRIENDSHIP_ID";
 
-export const createFriendshipId = createBrandedValidator<string, "FriendshipId", FriendshipIdError>(
-  (input) => {
-    if (!UUID_REGEX.test(input)) {
-      return err("INVALID_FRIENDSHIP_ID");
-    }
-    return ok(input.toLowerCase());
-  },
+const friendshipIdFactory = createUuidIdFactory<"FriendshipId", FriendshipIdError>(
+  "INVALID_FRIENDSHIP_ID",
 );
 
-const brandFriendshipId = createBrandedTransform<string, string, "FriendshipId">((id) => id);
-
-export function generateFriendshipId(): FriendshipId {
-  return brandFriendshipId(randomUUID());
-}
+export const createFriendshipId = friendshipIdFactory.parse;
+export const generateFriendshipId = friendshipIdFactory.generate;
 
 export function parseHandleLookupInput(raw: string): Result<Handle, HandleError> {
   const trimmed = raw.trim();
@@ -36,12 +26,17 @@ export function parseHandleLookupInput(raw: string): Result<Handle, HandleError>
   return createHandle(trimmed);
 }
 
-export type MemberPair = {
+type RawMemberPair = {
   readonly memberLowId: MemberId;
   readonly memberHighId: MemberId;
 };
 
+export type MemberPair = Brand<RawMemberPair, "MemberPair">;
 export type MemberPairError = "SELF_FRIENDSHIP_NOT_ALLOWED";
+
+const brandMemberPair = createBrandedTransform<RawMemberPair, RawMemberPair, "MemberPair">(
+  (pair) => pair,
+);
 
 export function createMemberPair(
   firstId: MemberId,
@@ -52,8 +47,8 @@ export function createMemberPair(
   }
 
   return firstId < secondId
-    ? ok({ memberLowId: firstId, memberHighId: secondId })
-    : ok({ memberLowId: secondId, memberHighId: firstId });
+    ? ok(brandMemberPair({ memberLowId: firstId, memberHighId: secondId }))
+    : ok(brandMemberPair({ memberLowId: secondId, memberHighId: firstId }));
 }
 
 export function isMemberInPair(pair: MemberPair, memberId: MemberId): boolean {
@@ -238,6 +233,7 @@ export type RerequestFriendshipError =
 export function rerequestFriendship(
   friendship: Friendship,
   actorId: MemberId,
+  nextId: FriendshipId,
   requestedAt: UtcTimestamp,
 ): Result<PendingFriendship, RerequestFriendshipError> {
   const otherMemberId = getOtherMemberId(friendship.pair, actorId);
@@ -256,11 +252,11 @@ export function rerequestFriendship(
     case "cancelled":
       return ok({
         status: "pending",
-        id: friendship.id,
+        id: nextId,
         pair: friendship.pair,
         requesterId: actorId,
         addresseeId: otherMemberId,
-        createdAt: friendship.createdAt,
+        createdAt: requestedAt,
         updatedAt: requestedAt,
       });
   }
@@ -283,30 +279,5 @@ export function validateUnfriend(
     case "declined":
     case "cancelled":
       return err("NOT_ACCEPTED");
-  }
-}
-
-export type FriendshipEvent =
-  | { readonly kind: "accept"; readonly actorId: MemberId; readonly at: UtcTimestamp }
-  | { readonly kind: "decline"; readonly actorId: MemberId; readonly at: UtcTimestamp }
-  | { readonly kind: "cancel"; readonly actorId: MemberId; readonly at: UtcTimestamp }
-  | { readonly kind: "rerequest"; readonly actorId: MemberId; readonly at: UtcTimestamp };
-
-export type FriendshipTransitionError =
-  AcceptFriendshipError | DeclineFriendshipError | CancelFriendshipError | RerequestFriendshipError;
-
-export function transitionFriendship(
-  friendship: Friendship,
-  event: FriendshipEvent,
-): Result<Friendship, FriendshipTransitionError> {
-  switch (event.kind) {
-    case "accept":
-      return acceptFriendship(friendship, event.actorId, event.at);
-    case "decline":
-      return declineFriendship(friendship, event.actorId, event.at);
-    case "cancel":
-      return cancelFriendship(friendship, event.actorId, event.at);
-    case "rerequest":
-      return rerequestFriendship(friendship, event.actorId, event.at);
   }
 }
