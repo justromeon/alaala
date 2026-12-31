@@ -8,6 +8,7 @@ import * as schema from "./schema";
 const DEFAULT_MIGRATIONS_FOLDER = fileURLToPath(new URL("../../../drizzle", import.meta.url));
 
 export type Database = NodePgDatabase<typeof schema>;
+export type DatabaseTransaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 export type DatabaseHealthError = {
   readonly kind: "DATABASE_UNAVAILABLE";

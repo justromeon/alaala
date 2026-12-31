@@ -1,10 +1,13 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { Scalar } from "@scalar/hono-api-reference";
 import { HTTPException } from "hono/http-exception";
+import { createFriendshipService, type UnfriendCleanupHook } from "../application/friendship";
 import { createMemberAuthService } from "../application/member-auth";
 import type { Clock, EmailSender, ImageStore } from "../application/ports";
 import { normalizeAppBaseUrl } from "../config/env";
 import type { DatabaseClient } from "../infrastructure/db/client";
+import { createSessionAuth } from "./auth-context";
+import { registerFriendshipRoutes } from "./friendship-routes";
 import { registerMemberAuthRoutes } from "./member-auth-routes";
 
 const DEFAULT_APP_BASE_URL = "http://localhost:3000";
@@ -15,6 +18,7 @@ export type AppAdapters = {
   readonly emailSender: EmailSender;
   readonly imageStore: ImageStore;
   readonly appBaseUrl?: string;
+  readonly onUnfriendCleanup?: readonly UnfriendCleanupHook[];
 };
 
 const healthyResponseSchema = z
@@ -71,6 +75,16 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     emailSender: adapters.emailSender,
     appBaseUrl,
   });
+
+  const friendshipService = createFriendshipService({
+    db: adapters.db,
+    clock: adapters.clock,
+    ...(adapters.onUnfriendCleanup !== undefined
+      ? { onUnfriendCleanup: adapters.onUnfriendCleanup }
+      : {}),
+  });
+
+  const sessionAuth = createSessionAuth(authService);
 
   const app = new OpenAPIHono({
     defaultHook: (result, c) => {
@@ -145,9 +159,11 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     );
   });
 
-  registerMemberAuthRoutes(app, authService, {
+  registerMemberAuthRoutes(app, authService, sessionAuth, {
     cookieSecure: appBaseUrl.startsWith("https://"),
   });
+
+  registerFriendshipRoutes(app, friendshipService, sessionAuth);
 
   app.doc31("/api/openapi.json", {
     openapi: "3.1.0",

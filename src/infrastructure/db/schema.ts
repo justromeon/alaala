@@ -1,4 +1,5 @@
-import { date, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { check, date, index, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 
 export const members = pgTable("members", {
   id: uuid("id").primaryKey(),
@@ -41,4 +42,44 @@ export const emailVerificationTokens = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull(),
   },
   (table) => [index("email_verification_tokens_member_id_idx").on(table.memberId)],
+);
+
+export const friendships = pgTable(
+  "friendships",
+  {
+    id: uuid("id").primaryKey(),
+    memberLowId: uuid("member_low_id")
+      .notNull()
+      .references(() => members.id, { onDelete: "cascade" }),
+    memberHighId: uuid("member_high_id")
+      .notNull()
+      .references(() => members.id, { onDelete: "cascade" }),
+    requesterId: uuid("requester_id")
+      .notNull()
+      .references(() => members.id, { onDelete: "cascade" }),
+    status: text("status").notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
+    declinedAt: timestamp("declined_at", { withTimezone: true, mode: "date" }),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    unique("friendships_member_pair_unique").on(table.memberLowId, table.memberHighId),
+    index("friendships_member_high_id_idx").on(table.memberHighId),
+    index("friendships_status_idx").on(table.status),
+    check("friendships_canonical_pair_check", sql`${table.memberLowId} < ${table.memberHighId}`),
+    check(
+      "friendships_requester_in_pair_check",
+      sql`${table.requesterId} = ${table.memberLowId} OR ${table.requesterId} = ${table.memberHighId}`,
+    ),
+    check(
+      "friendships_status_check",
+      sql`${table.status} IN ('pending', 'accepted', 'declined', 'cancelled')`,
+    ),
+    check(
+      "friendships_status_timestamps_check",
+      sql`(${table.status} = 'pending' AND ${table.acceptedAt} IS NULL AND ${table.declinedAt} IS NULL AND ${table.cancelledAt} IS NULL) OR (${table.status} = 'accepted' AND ${table.acceptedAt} IS NOT NULL AND ${table.declinedAt} IS NULL AND ${table.cancelledAt} IS NULL) OR (${table.status} = 'declined' AND ${table.acceptedAt} IS NULL AND ${table.declinedAt} IS NOT NULL AND ${table.cancelledAt} IS NULL) OR (${table.status} = 'cancelled' AND ${table.acceptedAt} IS NULL AND ${table.declinedAt} IS NULL AND ${table.cancelledAt} IS NOT NULL)`,
+    ),
+  ],
 );
