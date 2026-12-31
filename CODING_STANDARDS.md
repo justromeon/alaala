@@ -70,3 +70,9 @@ For full Before/After TypeScript examples of each rule, see [docs/designing-with
   - **Property-based tests** (`fast-check`): universal invariants and boundary laws.
   - **Type-level tests** (`expectTypeOf` in Vitest): compile-time guarantees (nominal brand incompatibility, illegal states rejected).
   - **Integration / contract tests**: real boundary parsing (Zod schemas, storage, HTTP/CLI handlers).
+
+## 12. Infrastructure Lifecycle Seams
+
+- **Single seam for stateful I/O clients**: Construct database pools and other stateful driver handles through one infrastructure factory (such as `createDatabaseClient`) so lifecycle invariants live in one place.
+- **Handle background errors and drain on shutdown**: Attach `'error'` listeners to Node `EventEmitter` resources (such as `pg.Pool`) to route idle disconnects to logging or an injected handler, and make `close()`/`teardown()` idempotent while waiting until underlying sockets finish closing before resolving.
+- **Exercise concurrent teardown**: Test stateful harnesses and client lifecycles with multiple concurrent connections so async close/teardown races surface deterministically instead of passing single-connection happy paths by coincidence.

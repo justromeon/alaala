@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
-import { Pool, type PoolConfig } from "pg";
+import { Pool, type PoolClient, type PoolConfig } from "pg";
 import { err, ok, type Result } from "../../shared/result";
 import * as schema from "./schema";
 
@@ -24,6 +24,7 @@ export type DatabaseClient = {
 export type DatabaseClientOptions = {
   readonly connectionString: string;
   readonly connectionTimeoutMillis?: number;
+  readonly onPoolError?: (error: Error) => void;
 };
 
 export function createDatabaseClient(options: DatabaseClientOptions): DatabaseClient {
@@ -36,6 +37,27 @@ export function createDatabaseClient(options: DatabaseClientOptions): DatabaseCl
   }
 
   const pool = new Pool(poolConfig);
+  const liveClients = new Set<PoolClient>();
+  let onAllClientsRemoved: (() => void) | undefined;
+  let closePromise: Promise<void> | undefined;
+
+  pool.on("connect", (client) => {
+    liveClients.add(client);
+  });
+
+  pool.on("remove", (client) => {
+    liveClients.delete(client);
+    if (liveClients.size === 0 && onAllClientsRemoved !== undefined) {
+      const resolve = onAllClientsRemoved;
+      onAllClientsRemoved = undefined;
+      resolve();
+    }
+  });
+
+  pool.on("error", (error) => {
+    options.onPoolError?.(error);
+  });
+
   const db = drizzle(pool, { schema });
 
   return {
@@ -51,7 +73,24 @@ export function createDatabaseClient(options: DatabaseClientOptions): DatabaseCl
       }
     },
     async close(): Promise<void> {
-      await pool.end();
+      if (closePromise !== undefined) {
+        return closePromise;
+      }
+
+      closePromise = (async () => {
+        await pool.end();
+
+        // pg-pool resolves end() as soon as client.end() is initiated, before the
+        // underlying sockets finish closing and emit "remove". Wait for full socket
+        // closure so callers (such as test DB teardown) cannot race closing sessions.
+        if (liveClients.size > 0) {
+          await new Promise<void>((resolve) => {
+            onAllClientsRemoved = resolve;
+          });
+        }
+      })();
+
+      return closePromise;
     },
   };
 }

@@ -75,10 +75,31 @@ export default defineConfig(
         },
       ],
 
+      // Enforce a single PostgreSQL pool seam so error handling and socket draining cannot be bypassed.
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "pg",
+              message:
+                "Use `createDatabaseClient` from `src/infrastructure/db/client.ts` instead of importing `pg` directly.",
+            },
+          ],
+        },
+      ],
+
       eqeqeq: ["error", "always"],
       "no-var": "error",
       "prefer-const": "error",
       "no-param-reassign": "error",
+    },
+  },
+
+  {
+    files: ["src/infrastructure/db/client.ts"],
+    rules: {
+      "no-restricted-imports": "off",
     },
   },
 

@@ -91,4 +91,87 @@ describe("PostgreSQL integration test harness", () => {
       await unreachable.close();
     }
   });
+
+  it("drains all pooled connections before close() resolves and tears down without 57P01 pool errors", async () => {
+    const poolErrors: Error[] = [];
+
+    for (let i = 0; i < 10; i += 1) {
+      const testDb = await createTestDatabase();
+      testDb.client.pool.on("error", (error) => {
+        poolErrors.push(error);
+      });
+
+      try {
+        await Promise.all(
+          Array.from({ length: 4 }, () => testDb.client.pool.query("SELECT pg_sleep(0.005)")),
+        );
+      } finally {
+        await testDb.teardown();
+      }
+    }
+
+    expect(poolErrors).toEqual([]);
+  });
+
+  it("drains sockets on close() and routes idle backend termination to onPoolError without crashing", async () => {
+    const testDb = await createTestDatabase();
+    const observedErrors: Error[] = [];
+    const baseUrl = new URL(
+      process.env["TEST_DATABASE_URL"] ?? "postgres://alaala:alaala@localhost:5432/alaala_test",
+    );
+    baseUrl.pathname = `/${testDb.databaseName}`;
+
+    const observedClient = createDatabaseClient({
+      connectionString: baseUrl.toString(),
+      onPoolError: (error) => {
+        observedErrors.push(error);
+      },
+    });
+
+    let connected = 0;
+    let removed = 0;
+    observedClient.pool.on("connect", () => {
+      connected += 1;
+    });
+    observedClient.pool.on("remove", () => {
+      removed += 1;
+    });
+
+    try {
+      expect(observedClient.pool.listenerCount("error")).toBeGreaterThanOrEqual(1);
+
+      const pidResult = await observedClient.pool.query<{ pid: number }>(
+        "SELECT pg_backend_pid() AS pid",
+      );
+      const idlePid = pidResult.rows[0]?.pid;
+      expect(idlePid).toBeTypeOf("number");
+
+      const errorArrived = new Promise<void>((resolve) => {
+        observedClient.pool.once("error", () => {
+          resolve();
+        });
+      });
+
+      await testDb.client.pool.query("SELECT pg_terminate_backend($1)", [idlePid]);
+      await errorArrived;
+
+      expect(observedErrors).toHaveLength(1);
+      expect(observedErrors[0]?.message).toContain(
+        "terminating connection due to administrator command",
+      );
+      expect(await observedClient.checkConnection()).toEqual({ ok: true, value: undefined });
+
+      await Promise.all(
+        Array.from({ length: 4 }, () => observedClient.pool.query("SELECT pg_sleep(0.005)")),
+      );
+      await observedClient.close();
+      expect(removed).toBe(connected);
+
+      // Calling close() a second time is idempotent.
+      await observedClient.close();
+    } finally {
+      await observedClient.close();
+      await testDb.teardown();
+    }
+  });
 });
