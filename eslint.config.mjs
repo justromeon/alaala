@@ -93,6 +93,28 @@ export default defineConfig(
       "no-var": "error",
       "prefer-const": "error",
       "no-param-reassign": "error",
+
+      // Prevent deeply nested control flow, callback pyramids, and bloated function bodies.
+      // Modified cyclomatic complexity counts an entire exhaustive `switch` as +1 so
+      // discriminated-union dispatch is never penalized.
+      "max-depth": ["error", 3],
+      "max-nested-callbacks": ["error", 3],
+      complexity: ["error", { max: 12, variant: "modified" }],
+      "max-lines-per-function": [
+        "error",
+        { max: 80, skipBlankLines: true, skipComments: true, IIFEs: true },
+      ],
+    },
+  },
+
+  {
+    files: ["**/*.test.ts"],
+    rules: {
+      // Vitest suites naturally nest `describe`/`it`/`fc.property` callbacks and span long blocks.
+      "max-depth": "off",
+      "max-nested-callbacks": "off",
+      complexity: "off",
+      "max-lines-per-function": "off",
     },
   },
 

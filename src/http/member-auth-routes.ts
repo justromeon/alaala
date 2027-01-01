@@ -404,22 +404,18 @@ function renderHtmlPage(title: string, bodyContent: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>${escapeHtml(title)} — Alaala</title></head><body><main><h1>${escapeHtml(title)}</h1>${bodyContent}</main></body></html>`;
 }
 
-export function registerMemberAuthRoutes(
+async function revokeSupersededSession(c: Context, authService: MemberAuthService): Promise<void> {
+  const existingToken = getCookie(c, SESSION_COOKIE_NAME);
+  if (existingToken !== undefined && existingToken.length > 0) {
+    await authService.logout(existingToken);
+  }
+}
+
+function registerSessionRoutes(
   app: OpenAPIHono,
   authService: MemberAuthService,
-  sessionAuth: SessionAuth,
-  options: { readonly cookieSecure: boolean },
+  cookieSecure: boolean,
 ): void {
-  app.use("/api/members/*", sessionAuth.requireAuthMiddleware);
-  app.use("/api/auth/verify-email/resend", sessionAuth.requireAuthMiddleware);
-
-  async function revokeSupersededSession(c: Context): Promise<void> {
-    const existingToken = getCookie(c, SESSION_COOKIE_NAME);
-    if (existingToken !== undefined && existingToken.length > 0) {
-      await authService.logout(existingToken);
-    }
-  }
-
   app.openapi(signupRoute, async (c) => {
     const body = c.req.valid("json");
     const result = await authService.signup(body);
@@ -444,8 +440,8 @@ export function registerMemberAuthRoutes(
       }
     }
 
-    await revokeSupersededSession(c);
-    setSessionCookie(c, result.value.sessionToken, options.cookieSecure);
+    await revokeSupersededSession(c, authService);
+    setSessionCookie(c, result.value.sessionToken, cookieSecure);
 
     return c.json(
       {
@@ -464,8 +460,8 @@ export function registerMemberAuthRoutes(
       return c.json(apiErrorBody("INVALID_CREDENTIALS", "Invalid email address or password."), 401);
     }
 
-    await revokeSupersededSession(c);
-    setSessionCookie(c, result.value.sessionToken, options.cookieSecure);
+    await revokeSupersededSession(c, authService);
+    setSessionCookie(c, result.value.sessionToken, cookieSecure);
 
     return c.json(
       {
@@ -481,11 +477,17 @@ export function registerMemberAuthRoutes(
       await authService.logout(token);
     }
 
-    clearSessionCookie(c, options.cookieSecure);
+    clearSessionCookie(c, cookieSecure);
 
     return c.json({ loggedOut: true as const }, 200);
   });
+}
 
+function registerMemberProfileRoutes(
+  app: OpenAPIHono,
+  authService: MemberAuthService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(getMeRoute, (c) => {
     const member = sessionAuth.getAuthenticatedMember(c);
     if (member === undefined) {
@@ -500,6 +502,37 @@ export function registerMemberAuthRoutes(
     );
   });
 
+  app.openapi(patchMeRoute, async (c) => {
+    const member = sessionAuth.getAuthenticatedMember(c);
+    if (member === undefined) {
+      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
+    }
+
+    const body = c.req.valid("json");
+    const result = await authService.updateProfile(member, body);
+    if (!result.ok) {
+      switch (result.error.kind) {
+        case "VALIDATION_FAILED":
+          return c.json(validationErrorBody(result.error.fields), 400);
+        case "MEMBER_NOT_FOUND":
+          return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
+      }
+    }
+
+    return c.json(
+      {
+        member: serializeMember(result.value),
+      },
+      200,
+    );
+  });
+}
+
+function registerEmailVerificationApiRoutes(
+  app: OpenAPIHono,
+  authService: MemberAuthService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(verifyEmailRoute, async (c) => {
     const body = c.req.valid("json");
     const result = await authService.verifyEmailByToken(body.token);
@@ -558,32 +591,12 @@ export function registerMemberAuthRoutes(
 
     return c.json({ sent: true as const }, 200);
   });
+}
 
-  app.openapi(patchMeRoute, async (c) => {
-    const member = sessionAuth.getAuthenticatedMember(c);
-    if (member === undefined) {
-      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
-    }
-
-    const body = c.req.valid("json");
-    const result = await authService.updateProfile(member, body);
-    if (!result.ok) {
-      switch (result.error.kind) {
-        case "VALIDATION_FAILED":
-          return c.json(validationErrorBody(result.error.fields), 400);
-        case "MEMBER_NOT_FOUND":
-          return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
-      }
-    }
-
-    return c.json(
-      {
-        member: serializeMember(result.value),
-      },
-      200,
-    );
-  });
-
+function registerEmailVerificationPageRoutes(
+  app: OpenAPIHono,
+  authService: MemberAuthService,
+): void {
   // Prefetcher-safe email verification link routes (ADR-0003: GET renders without mutating, POST consumes token).
   app.get("/verify-email", (c) => {
     const token = c.req.query("token")?.trim() ?? "";
@@ -657,4 +670,19 @@ export function registerMemberAuthRoutes(
       200,
     );
   });
+}
+
+export function registerMemberAuthRoutes(
+  app: OpenAPIHono,
+  authService: MemberAuthService,
+  sessionAuth: SessionAuth,
+  options: { readonly cookieSecure: boolean },
+): void {
+  app.use("/api/members/*", sessionAuth.requireAuthMiddleware);
+  app.use("/api/auth/verify-email/resend", sessionAuth.requireAuthMiddleware);
+
+  registerSessionRoutes(app, authService, options.cookieSecure);
+  registerMemberProfileRoutes(app, authService, sessionAuth);
+  registerEmailVerificationApiRoutes(app, authService, sessionAuth);
+  registerEmailVerificationPageRoutes(app, authService);
 }

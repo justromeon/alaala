@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, or } from "drizzle-orm";
-import { createMemberPair } from "../domain/friendship";
+import { createMemberPair, type MemberPair } from "../domain/friendship";
 import { createImageKey, type ImageKey } from "../domain/image-key";
 import { createMemberId, type MemberId, type MemberIdError } from "../domain/member";
 import {
@@ -18,7 +18,7 @@ import {
   type MemoryId,
   type OptionalCaptionError,
 } from "../domain/memory";
-import type { DatabaseClient } from "../infrastructure/db/client";
+import type { DatabaseClient, DatabaseTransaction } from "../infrastructure/db/client";
 import { extractPgUniqueConstraint } from "../infrastructure/db/pg-errors";
 import { friendships, members, memories } from "../infrastructure/db/schema";
 import { err, ok, type Result } from "../shared/result";
@@ -252,308 +252,359 @@ export function createMemoryUnfriendCleanupHook(deps: {
   };
 }
 
+type CleanupErrorReporter = (error: unknown) => void;
+
+type UpsertMemoryTxParams = {
+  readonly actorId: MemberId;
+  readonly recipientId: MemberId;
+  readonly pair: MemberPair;
+  readonly uploadedKey: ImageKey;
+  readonly caption: Caption | undefined;
+  readonly clock: Clock;
+};
+
+async function bestEffortDeleteMemoryObject(
+  imageStore: ImageStore,
+  reportCleanupError: CleanupErrorReporter,
+  key: ImageKey,
+): Promise<void> {
+  try {
+    const deleted = await imageStore.deleteObject(key);
+    if (!deleted.ok) {
+      reportCleanupError(
+        new Error(`Failed to delete stored memory object ${key}: ${deleted.error.kind}`),
+      );
+    }
+  } catch (error) {
+    reportCleanupError(error);
+  }
+}
+
+async function precheckMemoryAssignment(
+  db: DatabaseClient,
+  pair: MemberPair,
+  actorId: MemberId,
+  recipientId: MemberId,
+): Promise<Result<void, AuthorizationFailure>> {
+  const precheckRows = await db.db
+    .select()
+    .from(friendships)
+    .where(
+      and(
+        eq(friendships.memberLowId, pair.memberLowId),
+        eq(friendships.memberHighId, pair.memberHighId),
+      ),
+    )
+    .limit(1);
+
+  const precheckFriendship =
+    precheckRows[0] === undefined ? undefined : hydrateFriendship(precheckRows[0]);
+  const precheckAuth = authorizeMemoryAssignment(precheckFriendship, actorId, recipientId);
+  if (!precheckAuth.ok) {
+    return err(mapMemoryAuthorizationError(precheckAuth.error));
+  }
+
+  return ok(undefined);
+}
+
+async function upsertMemoryInTx(
+  tx: DatabaseTransaction,
+  params: UpsertMemoryTxParams,
+): Promise<CommitOutcome> {
+  // Lock the friendship row in SHARE mode so a concurrent unfriend (FOR UPDATE)
+  // cannot race with memory creation/replacement.
+  const friendshipRows = await tx
+    .select()
+    .from(friendships)
+    .where(
+      and(
+        eq(friendships.memberLowId, params.pair.memberLowId),
+        eq(friendships.memberHighId, params.pair.memberHighId),
+      ),
+    )
+    .for("share")
+    .limit(1);
+
+  const currentFriendship =
+    friendshipRows[0] === undefined ? undefined : hydrateFriendship(friendshipRows[0]);
+  const auth = authorizeMemoryAssignment(currentFriendship, params.actorId, params.recipientId);
+  if (!auth.ok) {
+    return err(mapMemoryAuthorizationError(auth.error));
+  }
+
+  const existingRows = await tx
+    .select()
+    .from(memories)
+    .where(and(eq(memories.authorId, params.actorId), eq(memories.recipientId, params.recipientId)))
+    .for("update")
+    .limit(1);
+
+  const now = params.clock.now();
+  const nowDate = new Date(toEpochMs(now));
+  const existingRow = existingRows[0];
+
+  if (existingRow !== undefined) {
+    const existing = hydrateMemory(existingRow);
+    const replaced = replaceMemory(existing, {
+      imageKey: params.uploadedKey,
+      caption: params.caption,
+      now,
+    });
+
+    await tx
+      .update(memories)
+      .set({
+        imageKey: replaced.memory.imageKey,
+        caption: replaced.memory.caption ?? null,
+        updatedAt: nowDate,
+      })
+      .where(eq(memories.id, existing.id));
+
+    const recipient = await fetchMemberSummaryInTx(tx, params.recipientId);
+    return ok({
+      outcome: "replaced",
+      memory: replaced.memory,
+      recipient,
+      supersededImageKey: replaced.supersededImageKey,
+      committedAt: now,
+    });
+  }
+
+  const created = createMemory({
+    id: generateMemoryId(),
+    assignment: auth.value,
+    imageKey: params.uploadedKey,
+    caption: params.caption,
+    now,
+  });
+
+  await tx.insert(memories).values({
+    id: created.id,
+    authorId: created.authorId,
+    recipientId: created.recipientId,
+    imageKey: created.imageKey,
+    caption: created.caption ?? null,
+    hiddenAt: null,
+    createdAt: nowDate,
+    updatedAt: nowDate,
+  });
+
+  const recipient = await fetchMemberSummaryInTx(tx, params.recipientId);
+  return ok({
+    outcome: "created",
+    memory: created,
+    recipient,
+    committedAt: now,
+  });
+}
+
+async function commitMemoryUpsertWithRetry(
+  deps: MemoryServiceDeps,
+  reportCleanupError: CleanupErrorReporter,
+  params: UpsertMemoryTxParams,
+): Promise<CommitOutcome> {
+  for (let attempt = 0; attempt < MAX_MEMORY_UPSERT_ATTEMPTS; attempt += 1) {
+    try {
+      return await deps.db.db.transaction((tx) => upsertMemoryInTx(tx, params));
+    } catch (cause) {
+      const constraint = extractPgUniqueConstraint(cause);
+      if (
+        constraint === "memories_author_recipient_unique" &&
+        attempt + 1 < MAX_MEMORY_UPSERT_ATTEMPTS
+      ) {
+        continue;
+      }
+
+      await bestEffortDeleteMemoryObject(deps.imageStore, reportCleanupError, params.uploadedKey);
+      throw cause;
+    }
+  }
+
+  await bestEffortDeleteMemoryObject(deps.imageStore, reportCleanupError, params.uploadedKey);
+  throw new Error("Exhausted memory upsert attempts");
+}
+
+async function assignOrReplaceMemory(
+  deps: MemoryServiceDeps,
+  reportCleanupError: CleanupErrorReporter,
+  input: AssignOrReplaceMemoryInput,
+): Promise<Result<AssignOrReplaceMemorySuccess, AssignOrReplaceMemoryError>> {
+  const recipientIdResult = createMemberId(input.rawRecipientId);
+  if (!recipientIdResult.ok) {
+    return err({ kind: "INVALID_RECIPIENT_ID", code: recipientIdResult.error });
+  }
+  const recipientId = recipientIdResult.value;
+
+  const pairResult = createMemberPair(input.actorId, recipientId);
+  if (!pairResult.ok) {
+    return err({ kind: "SELF_MEMORY_NOT_ALLOWED" });
+  }
+  const pair = pairResult.value;
+
+  // Verify Accepted Friendship before validating payload contents or running sharp/S3 upload
+  // so unauthorized callers consistently receive 403 and cannot trigger image processing.
+  const precheck = await precheckMemoryAssignment(deps.db, pair, input.actorId, recipientId);
+  if (!precheck.ok) {
+    return precheck;
+  }
+
+  const captionResult = parseOptionalCaption(input.rawCaption);
+  if (!captionResult.ok) {
+    return err({ kind: "INVALID_CAPTION", code: captionResult.error });
+  }
+
+  if (input.imageBytes.byteLength === 0) {
+    return err({ kind: "INVALID_IMAGE", reason: "Image file must not be empty" });
+  }
+
+  const stored = await deps.imageStore.putMemoryImage({
+    authorId: input.actorId,
+    recipientId,
+    bytes: input.imageBytes,
+  });
+  if (!stored.ok) {
+    return stored;
+  }
+
+  const uploadedKey = stored.value.key;
+  const commitOutcome = await commitMemoryUpsertWithRetry(deps, reportCleanupError, {
+    actorId: input.actorId,
+    recipientId,
+    pair,
+    uploadedKey,
+    caption: captionResult.value,
+    clock: deps.clock,
+  });
+
+  if (!commitOutcome.ok) {
+    await bestEffortDeleteMemoryObject(deps.imageStore, reportCleanupError, uploadedKey);
+    return commitOutcome;
+  }
+
+  if (
+    commitOutcome.value.outcome === "replaced" &&
+    commitOutcome.value.supersededImageKey !== undefined
+  ) {
+    await bestEffortDeleteMemoryObject(
+      deps.imageStore,
+      reportCleanupError,
+      commitOutcome.value.supersededImageKey,
+    );
+  }
+
+  const presigned = await deps.imageStore.presignGetUrl(
+    commitOutcome.value.memory.imageKey,
+    commitOutcome.value.committedAt,
+  );
+  if (!presigned.ok) {
+    return err(mapPresignError(presigned.error));
+  }
+
+  return ok({
+    outcome: commitOutcome.value.outcome,
+    memory: {
+      id: commitOutcome.value.memory.id,
+      recipient: commitOutcome.value.recipient,
+      caption: commitOutcome.value.memory.caption,
+      imageUrl: presigned.value,
+      createdAt: commitOutcome.value.memory.createdAt,
+      updatedAt: commitOutcome.value.memory.updatedAt,
+    },
+  });
+}
+
+async function deleteMemory(
+  deps: MemoryServiceDeps,
+  reportCleanupError: CleanupErrorReporter,
+  actorId: MemberId,
+  rawRecipientId: string,
+): Promise<Result<DeleteMemorySuccess, DeleteMemoryError>> {
+  const recipientIdResult = createMemberId(rawRecipientId);
+  if (!recipientIdResult.ok) {
+    return err({ kind: "INVALID_RECIPIENT_ID", code: recipientIdResult.error });
+  }
+  const recipientId = recipientIdResult.value;
+
+  const deletedRows = await deps.db.db
+    .delete(memories)
+    .where(and(eq(memories.authorId, actorId), eq(memories.recipientId, recipientId)))
+    .returning({
+      id: memories.id,
+      imageKey: memories.imageKey,
+    });
+
+  const deletedRow = deletedRows[0];
+  if (deletedRow === undefined) {
+    return err({ kind: "MEMORY_NOT_FOUND" });
+  }
+
+  const memoryId = createMemoryId(deletedRow.id);
+  const imageKey = createImageKey(deletedRow.imageKey);
+  if (!memoryId.ok || !imageKey.ok) {
+    throw new Error(`Corrupt persisted memory deleted row: ${deletedRow.id}`);
+  }
+
+  await bestEffortDeleteMemoryObject(deps.imageStore, reportCleanupError, imageKey.value);
+
+  return ok({
+    memoryId: memoryId.value,
+    recipientId,
+  });
+}
+
+async function listAuthoredMemories(
+  deps: MemoryServiceDeps,
+  actorId: MemberId,
+): Promise<Result<readonly AuthoredMemoryView[], ListAuthoredMemoriesError>> {
+  const rows = await deps.db.db
+    .select({
+      memory: memories,
+      recipient: {
+        id: members.id,
+        handle: members.handle,
+        displayName: members.displayName,
+      },
+    })
+    .from(memories)
+    .innerJoin(members, eq(memories.recipientId, members.id))
+    .where(eq(memories.authorId, actorId))
+    .orderBy(desc(memories.updatedAt), asc(memories.id));
+
+  const now = deps.clock.now();
+  const views: AuthoredMemoryView[] = [];
+
+  for (const row of rows) {
+    const memory = hydrateMemory(row.memory);
+    const recipient = hydrateMemberSummary(row.recipient);
+    const presigned = await deps.imageStore.presignGetUrl(memory.imageKey, now);
+    if (!presigned.ok) {
+      return err(mapPresignError(presigned.error));
+    }
+
+    views.push({
+      id: memory.id,
+      recipient,
+      caption: memory.caption,
+      imageUrl: presigned.value,
+      createdAt: memory.createdAt,
+      updatedAt: memory.updatedAt,
+    });
+  }
+
+  return ok(views);
+}
+
 export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
-  const reportCleanupError =
+  const reportCleanupError: CleanupErrorReporter =
     deps.onStorageCleanupError ??
     ((error: unknown) => {
       console.error("Best-effort memory image cleanup failed:", error);
     });
 
-  async function bestEffortDeleteObject(key: ImageKey): Promise<void> {
-    try {
-      const deleted = await deps.imageStore.deleteObject(key);
-      if (!deleted.ok) {
-        reportCleanupError(
-          new Error(`Failed to delete stored memory object ${key}: ${deleted.error.kind}`),
-        );
-      }
-    } catch (error) {
-      reportCleanupError(error);
-    }
-  }
-
   return {
-    async assignOrReplaceMemory(
-      input: AssignOrReplaceMemoryInput,
-    ): Promise<Result<AssignOrReplaceMemorySuccess, AssignOrReplaceMemoryError>> {
-      const recipientIdResult = createMemberId(input.rawRecipientId);
-      if (!recipientIdResult.ok) {
-        return err({ kind: "INVALID_RECIPIENT_ID", code: recipientIdResult.error });
-      }
-      const recipientId = recipientIdResult.value;
-
-      const pairResult = createMemberPair(input.actorId, recipientId);
-      if (!pairResult.ok) {
-        return err({ kind: "SELF_MEMORY_NOT_ALLOWED" });
-      }
-      const pair = pairResult.value;
-
-      // Verify Accepted Friendship before validating payload contents or running sharp/S3 upload
-      // so unauthorized callers consistently receive 403 and cannot trigger image processing.
-      const precheckRows = await deps.db.db
-        .select()
-        .from(friendships)
-        .where(
-          and(
-            eq(friendships.memberLowId, pair.memberLowId),
-            eq(friendships.memberHighId, pair.memberHighId),
-          ),
-        )
-        .limit(1);
-
-      const precheckFriendship =
-        precheckRows[0] === undefined ? undefined : hydrateFriendship(precheckRows[0]);
-      const precheckAuth = authorizeMemoryAssignment(
-        precheckFriendship,
-        input.actorId,
-        recipientId,
-      );
-      if (!precheckAuth.ok) {
-        return err(mapMemoryAuthorizationError(precheckAuth.error));
-      }
-
-      const captionResult = parseOptionalCaption(input.rawCaption);
-      if (!captionResult.ok) {
-        return err({ kind: "INVALID_CAPTION", code: captionResult.error });
-      }
-      const caption = captionResult.value;
-
-      if (input.imageBytes.byteLength === 0) {
-        return err({ kind: "INVALID_IMAGE", reason: "Image file must not be empty" });
-      }
-
-      const stored = await deps.imageStore.putMemoryImage({
-        authorId: input.actorId,
-        recipientId,
-        bytes: input.imageBytes,
-      });
-      if (!stored.ok) {
-        return stored;
-      }
-
-      const uploadedKey = stored.value.key;
-      let commitOutcome: CommitOutcome | undefined;
-
-      for (let attempt = 0; attempt < MAX_MEMORY_UPSERT_ATTEMPTS; attempt += 1) {
-        try {
-          commitOutcome = await deps.db.db.transaction(async (tx): Promise<CommitOutcome> => {
-            // Lock the friendship row in SHARE mode so a concurrent unfriend (FOR UPDATE)
-            // cannot race with memory creation/replacement.
-            const friendshipRows = await tx
-              .select()
-              .from(friendships)
-              .where(
-                and(
-                  eq(friendships.memberLowId, pair.memberLowId),
-                  eq(friendships.memberHighId, pair.memberHighId),
-                ),
-              )
-              .for("share")
-              .limit(1);
-
-            const currentFriendship =
-              friendshipRows[0] === undefined ? undefined : hydrateFriendship(friendshipRows[0]);
-            const auth = authorizeMemoryAssignment(currentFriendship, input.actorId, recipientId);
-            if (!auth.ok) {
-              return err(mapMemoryAuthorizationError(auth.error));
-            }
-
-            const existingRows = await tx
-              .select()
-              .from(memories)
-              .where(
-                and(eq(memories.authorId, input.actorId), eq(memories.recipientId, recipientId)),
-              )
-              .for("update")
-              .limit(1);
-
-            const now = deps.clock.now();
-            const nowDate = new Date(toEpochMs(now));
-            const existingRow = existingRows[0];
-
-            if (existingRow !== undefined) {
-              const existing = hydrateMemory(existingRow);
-              const replaced = replaceMemory(existing, {
-                imageKey: uploadedKey,
-                caption,
-                now,
-              });
-
-              await tx
-                .update(memories)
-                .set({
-                  imageKey: replaced.memory.imageKey,
-                  caption: replaced.memory.caption ?? null,
-                  updatedAt: nowDate,
-                })
-                .where(eq(memories.id, existing.id));
-
-              const recipient = await fetchMemberSummaryInTx(tx, recipientId);
-              return ok({
-                outcome: "replaced",
-                memory: replaced.memory,
-                recipient,
-                supersededImageKey: replaced.supersededImageKey,
-                committedAt: now,
-              });
-            }
-
-            const created = createMemory({
-              id: generateMemoryId(),
-              assignment: auth.value,
-              imageKey: uploadedKey,
-              caption,
-              now,
-            });
-
-            await tx.insert(memories).values({
-              id: created.id,
-              authorId: created.authorId,
-              recipientId: created.recipientId,
-              imageKey: created.imageKey,
-              caption: created.caption ?? null,
-              hiddenAt: null,
-              createdAt: nowDate,
-              updatedAt: nowDate,
-            });
-
-            const recipient = await fetchMemberSummaryInTx(tx, recipientId);
-            return ok({
-              outcome: "created",
-              memory: created,
-              recipient,
-              committedAt: now,
-            });
-          });
-          break;
-        } catch (cause) {
-          const constraint = extractPgUniqueConstraint(cause);
-          if (
-            constraint === "memories_author_recipient_unique" &&
-            attempt + 1 < MAX_MEMORY_UPSERT_ATTEMPTS
-          ) {
-            continue;
-          }
-
-          await bestEffortDeleteObject(uploadedKey);
-          throw cause;
-        }
-      }
-
-      if (commitOutcome === undefined) {
-        await bestEffortDeleteObject(uploadedKey);
-        throw new Error("Exhausted memory upsert attempts");
-      }
-
-      if (!commitOutcome.ok) {
-        await bestEffortDeleteObject(uploadedKey);
-        return commitOutcome;
-      }
-
-      if (
-        commitOutcome.value.outcome === "replaced" &&
-        commitOutcome.value.supersededImageKey !== undefined
-      ) {
-        await bestEffortDeleteObject(commitOutcome.value.supersededImageKey);
-      }
-
-      const presigned = await deps.imageStore.presignGetUrl(
-        commitOutcome.value.memory.imageKey,
-        commitOutcome.value.committedAt,
-      );
-      if (!presigned.ok) {
-        return err(mapPresignError(presigned.error));
-      }
-
-      return ok({
-        outcome: commitOutcome.value.outcome,
-        memory: {
-          id: commitOutcome.value.memory.id,
-          recipient: commitOutcome.value.recipient,
-          caption: commitOutcome.value.memory.caption,
-          imageUrl: presigned.value,
-          createdAt: commitOutcome.value.memory.createdAt,
-          updatedAt: commitOutcome.value.memory.updatedAt,
-        },
-      });
-    },
-
-    async deleteMemory(
-      actorId: MemberId,
-      rawRecipientId: string,
-    ): Promise<Result<DeleteMemorySuccess, DeleteMemoryError>> {
-      const recipientIdResult = createMemberId(rawRecipientId);
-      if (!recipientIdResult.ok) {
-        return err({ kind: "INVALID_RECIPIENT_ID", code: recipientIdResult.error });
-      }
-      const recipientId = recipientIdResult.value;
-
-      const deletedRows = await deps.db.db
-        .delete(memories)
-        .where(and(eq(memories.authorId, actorId), eq(memories.recipientId, recipientId)))
-        .returning({
-          id: memories.id,
-          imageKey: memories.imageKey,
-        });
-
-      const deletedRow = deletedRows[0];
-      if (deletedRow === undefined) {
-        return err({ kind: "MEMORY_NOT_FOUND" });
-      }
-
-      const memoryId = createMemoryId(deletedRow.id);
-      const imageKey = createImageKey(deletedRow.imageKey);
-      if (!memoryId.ok || !imageKey.ok) {
-        throw new Error(`Corrupt persisted memory deleted row: ${deletedRow.id}`);
-      }
-
-      await bestEffortDeleteObject(imageKey.value);
-
-      return ok({
-        memoryId: memoryId.value,
-        recipientId,
-      });
-    },
-
-    async listAuthoredMemories(
-      actorId: MemberId,
-    ): Promise<Result<readonly AuthoredMemoryView[], ListAuthoredMemoriesError>> {
-      const rows = await deps.db.db
-        .select({
-          memory: memories,
-          recipient: {
-            id: members.id,
-            handle: members.handle,
-            displayName: members.displayName,
-          },
-        })
-        .from(memories)
-        .innerJoin(members, eq(memories.recipientId, members.id))
-        .where(eq(memories.authorId, actorId))
-        .orderBy(desc(memories.updatedAt), asc(memories.id));
-
-      const now = deps.clock.now();
-      const views: AuthoredMemoryView[] = [];
-
-      for (const row of rows) {
-        const memory = hydrateMemory(row.memory);
-        const recipient = hydrateMemberSummary(row.recipient);
-        const presigned = await deps.imageStore.presignGetUrl(memory.imageKey, now);
-        if (!presigned.ok) {
-          return err(mapPresignError(presigned.error));
-        }
-
-        views.push({
-          id: memory.id,
-          recipient,
-          caption: memory.caption,
-          imageUrl: presigned.value,
-          createdAt: memory.createdAt,
-          updatedAt: memory.updatedAt,
-        });
-      }
-
-      return ok(views);
-    },
+    assignOrReplaceMemory: (input) => assignOrReplaceMemory(deps, reportCleanupError, input),
+    deleteMemory: (actorId, rawRecipientId) =>
+      deleteMemory(deps, reportCleanupError, actorId, rawRecipientId),
+    listAuthoredMemories: (actorId) => listAuthoredMemories(deps, actorId),
   };
 }
