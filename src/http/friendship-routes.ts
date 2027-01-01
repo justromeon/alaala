@@ -10,17 +10,12 @@ import type { SessionAuth } from "./auth-context";
 import {
   apiErrorBody,
   apiErrorResponseSchema,
+  jsonApiErrorContent,
+  jsonValidationErrorContent,
+  memberSummarySchema,
   validationErrorBody,
   validationErrorResponseSchema,
 } from "./responses";
-
-const memberSummarySchema = z
-  .object({
-    id: z.string(),
-    handle: z.string(),
-    displayName: z.string(),
-  })
-  .openapi("MemberSummary");
 
 const friendshipBaseFields = {
   id: z.string(),
@@ -117,18 +112,6 @@ const friendshipListsResponseSchema = z
 const friendshipIdParamSchema = z.object({
   friendshipId: z.string(),
 });
-
-const jsonApiErrorContent = {
-  "application/json": {
-    schema: apiErrorResponseSchema,
-  },
-};
-
-const jsonValidationErrorContent = {
-  "application/json": {
-    schema: validationErrorResponseSchema,
-  },
-};
 
 function pendingTransitionErrorResponses(forbiddenDescription: string) {
   return {

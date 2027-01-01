@@ -3,12 +3,14 @@ import { Scalar } from "@scalar/hono-api-reference";
 import { HTTPException } from "hono/http-exception";
 import { createFriendshipService, type UnfriendCleanupHook } from "../application/friendship";
 import { createMemberAuthService } from "../application/member-auth";
+import { createMemoryService, createMemoryUnfriendCleanupHook } from "../application/memory";
 import type { Clock, EmailSender, ImageStore } from "../application/ports";
 import { normalizeAppBaseUrl } from "../config/env";
 import type { DatabaseClient } from "../infrastructure/db/client";
 import { createSessionAuth } from "./auth-context";
 import { registerFriendshipRoutes } from "./friendship-routes";
 import { registerMemberAuthRoutes } from "./member-auth-routes";
+import { registerMemoryRoutes } from "./memory-routes";
 
 const DEFAULT_APP_BASE_URL = "http://localhost:3000";
 
@@ -20,6 +22,7 @@ export type AppAdapters = {
   readonly appBaseUrl?: string;
   readonly onUnfriendCleanup?: readonly UnfriendCleanupHook[];
   readonly onUnfriendAfterCommitError?: (error: unknown) => void;
+  readonly onStorageCleanupError?: (error: unknown) => void;
 };
 
 const healthyResponseSchema = z
@@ -77,14 +80,25 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     appBaseUrl,
   });
 
+  const memoryUnfriendCleanup = createMemoryUnfriendCleanupHook({
+    imageStore: adapters.imageStore,
+  });
+
   const friendshipService = createFriendshipService({
     db: adapters.db,
     clock: adapters.clock,
-    ...(adapters.onUnfriendCleanup !== undefined
-      ? { onUnfriendCleanup: adapters.onUnfriendCleanup }
-      : {}),
+    onUnfriendCleanup: [memoryUnfriendCleanup, ...(adapters.onUnfriendCleanup ?? [])],
     ...(adapters.onUnfriendAfterCommitError !== undefined
       ? { onAfterCommitError: adapters.onUnfriendAfterCommitError }
+      : {}),
+  });
+
+  const memoryService = createMemoryService({
+    db: adapters.db,
+    clock: adapters.clock,
+    imageStore: adapters.imageStore,
+    ...(adapters.onStorageCleanupError !== undefined
+      ? { onStorageCleanupError: adapters.onStorageCleanupError }
       : {}),
   });
 
@@ -168,6 +182,8 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
   });
 
   registerFriendshipRoutes(app, friendshipService, sessionAuth);
+
+  registerMemoryRoutes(app, memoryService, sessionAuth);
 
   app.doc31("/api/openapi.json", {
     openapi: "3.1.0",

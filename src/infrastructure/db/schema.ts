@@ -83,3 +83,31 @@ export const friendships = pgTable(
     ),
   ],
 );
+
+export const memories = pgTable(
+  "memories",
+  {
+    id: uuid("id").primaryKey(),
+    authorId: uuid("author_id")
+      .notNull()
+      .references(() => members.id, { onDelete: "cascade" }),
+    recipientId: uuid("recipient_id")
+      .notNull()
+      .references(() => members.id, { onDelete: "cascade" }),
+    imageKey: text("image_key").notNull(),
+    caption: text("caption"),
+    hiddenAt: timestamp("hidden_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    unique("memories_author_recipient_unique").on(table.authorId, table.recipientId),
+    index("memories_recipient_id_idx").on(table.recipientId),
+    check("memories_distinct_members_check", sql`${table.authorId} <> ${table.recipientId}`),
+    check("memories_image_key_non_empty_check", sql`char_length(${table.imageKey}) > 0`),
+    check(
+      "memories_caption_length_check",
+      sql`${table.caption} IS NULL OR (char_length(${table.caption}) >= 1 AND char_length(${table.caption}) <= 200)`,
+    ),
+  ],
+);

@@ -14,6 +14,14 @@ export const validationErrorResponseSchema = z
   })
   .openapi("ValidationErrorResponse");
 
+export const memberSummarySchema = z
+  .object({
+    id: z.string(),
+    handle: z.string(),
+    displayName: z.string(),
+  })
+  .openapi("MemberSummary");
+
 export const apiErrorResponseSchema = z
   .object({
     error: z.object({
@@ -22,6 +30,18 @@ export const apiErrorResponseSchema = z
     }),
   })
   .openapi("ApiErrorResponse");
+
+export const jsonApiErrorContent = {
+  "application/json": {
+    schema: apiErrorResponseSchema,
+  },
+};
+
+export const jsonValidationErrorContent = {
+  "application/json": {
+    schema: validationErrorResponseSchema,
+  },
+};
 
 export function apiErrorBody(
   code: string,

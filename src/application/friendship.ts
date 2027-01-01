@@ -145,7 +145,7 @@ function dateToUtcTimestamp(date: Date, columnName: string): UtcTimestamp {
   return parsed.value;
 }
 
-function hydrateMemberSummary(row: {
+export function hydrateMemberSummary(row: {
   readonly id: string;
   readonly handle: string;
   readonly displayName: string;
@@ -165,7 +165,7 @@ function hydrateMemberSummary(row: {
   };
 }
 
-function hydrateFriendship(row: FriendshipRow): Friendship {
+export function hydrateFriendship(row: FriendshipRow): Friendship {
   const id = createFriendshipId(row.id);
   const lowId = createMemberId(row.memberLowId);
   const highId = createMemberId(row.memberHighId);
@@ -236,7 +236,7 @@ function hydrateFriendship(row: FriendshipRow): Friendship {
   }
 }
 
-async function fetchMemberSummaryInTx(
+export async function fetchMemberSummaryInTx(
   tx: DatabaseTransaction,
   memberId: MemberId,
 ): Promise<MemberSummary> {
