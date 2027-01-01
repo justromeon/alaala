@@ -12,6 +12,7 @@ import {
   type StoreImageInput,
 } from "../application/ports";
 import { computePresignWindow } from "../domain/presign-window";
+import { processMemoryImage } from "../infrastructure/storage/image-pipeline";
 import { err, ok, type Result } from "../shared/result";
 import { toEpochMs, utcTimestampFromEpochMs, type UtcTimestamp } from "../shared/time";
 
@@ -64,6 +65,7 @@ export function createFakeEmailSender(): FakeEmailSender {
 
 export type InMemoryImageStore = ImageStore & {
   readonly hasObject: (key: ImageKey) => boolean;
+  readonly keys: () => readonly ImageKey[];
   readonly clear: () => void;
 };
 
@@ -74,25 +76,32 @@ export function createInMemoryImageStore(): InMemoryImageStore {
     hasObject(key: ImageKey): boolean {
       return objects.has(key);
     },
+    keys(): readonly ImageKey[] {
+      return [...objects.keys()];
+    },
     clear(): void {
       objects.clear();
     },
-    putMemoryImage(input: StoreImageInput): Promise<Result<StoredImage, ImageStoreError>> {
+    async putMemoryImage(input: StoreImageInput): Promise<Result<StoredImage, ImageStoreError>> {
       const keyResult = createMemoryImageKey(input.authorId, input.recipientId, randomUUID());
       if (!keyResult.ok) {
-        return Promise.resolve(
-          err({ kind: "INVALID_IMAGE", reason: "Failed to construct valid memory object key" }),
-        );
+        return err({
+          kind: "INVALID_IMAGE",
+          reason: "Failed to construct valid memory object key",
+        });
       }
 
-      objects.set(keyResult.value, new Uint8Array(input.bytes));
-      return Promise.resolve(
-        ok({
-          key: keyResult.value,
-          contentType: "image/webp",
-          byteLength: input.bytes.byteLength,
-        }),
-      );
+      const processed = await processMemoryImage(input.bytes);
+      if (!processed.ok) {
+        return processed;
+      }
+
+      objects.set(keyResult.value, processed.value.bytes);
+      return ok({
+        key: keyResult.value,
+        contentType: processed.value.contentType,
+        byteLength: processed.value.byteLength,
+      });
     },
     deleteObject(key: ImageKey): Promise<Result<void, ImageStoreError>> {
       objects.delete(key);
