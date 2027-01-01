@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { SmtpEmailSenderConfig } from "../infrastructure/email/smtp-email-sender";
+import type { S3ImageStoreConfig } from "../infrastructure/storage/s3-image-store";
 import { err, ok, type Result } from "../shared/result";
 
 const postgresUrlSchema = z.string().refine((value) => {
@@ -17,6 +18,8 @@ export function normalizeAppBaseUrl(raw: string): Result<string, "INVALID_BASE_U
     const parsed = new URL(raw);
     if (
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
       parsed.search.length > 0 ||
       parsed.hash.length > 0
     ) {
@@ -67,6 +70,13 @@ const envSchema = z
     SMTP_SECURE: booleanEnvSchema.optional(),
     SMTP_USER: z.string().min(1).optional(),
     SMTP_PASS: z.string().min(1).optional(),
+    S3_INTERNAL_ENDPOINT: httpBaseUrlSchema.optional(),
+    S3_PUBLIC_ENDPOINT: httpBaseUrlSchema.optional(),
+    S3_REGION: z.string().trim().min(1).optional(),
+    S3_BUCKET: z.string().trim().min(1).optional(),
+    S3_ACCESS_KEY_ID: z.string().min(1).optional(),
+    S3_SECRET_ACCESS_KEY: z.string().min(1).optional(),
+    S3_FORCE_PATH_STYLE: booleanEnvSchema.optional(),
   })
   .superRefine((data, ctx) => {
     const hasSecondarySmtpSetting =
@@ -91,6 +101,35 @@ const envSchema = z
         message: "SMTP_USER and SMTP_PASS must either both be set or both be omitted",
       });
     }
+
+    const hasAnyS3Setting =
+      data.S3_INTERNAL_ENDPOINT !== undefined ||
+      data.S3_PUBLIC_ENDPOINT !== undefined ||
+      data.S3_REGION !== undefined ||
+      data.S3_BUCKET !== undefined ||
+      data.S3_ACCESS_KEY_ID !== undefined ||
+      data.S3_SECRET_ACCESS_KEY !== undefined ||
+      data.S3_FORCE_PATH_STYLE !== undefined;
+
+    if (hasAnyS3Setting) {
+      const requiredS3Fields = [
+        ["S3_INTERNAL_ENDPOINT", data.S3_INTERNAL_ENDPOINT],
+        ["S3_PUBLIC_ENDPOINT", data.S3_PUBLIC_ENDPOINT],
+        ["S3_BUCKET", data.S3_BUCKET],
+        ["S3_ACCESS_KEY_ID", data.S3_ACCESS_KEY_ID],
+        ["S3_SECRET_ACCESS_KEY", data.S3_SECRET_ACCESS_KEY],
+      ] as const;
+
+      for (const [field, value] of requiredS3Fields) {
+        if (value === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: [field],
+            message: `${field} must be set when S3_* storage settings are provided`,
+          });
+        }
+      }
+    }
   });
 
 export type AppEnv = {
@@ -98,6 +137,7 @@ export type AppEnv = {
   readonly appBaseUrl: string;
   readonly databaseUrl: string;
   readonly smtp: SmtpEmailSenderConfig | undefined;
+  readonly s3: S3ImageStoreConfig | undefined;
 };
 
 export type EnvParseError = {
@@ -149,11 +189,29 @@ export function parseEnv(
         }
       : undefined;
 
+  const s3: S3ImageStoreConfig | undefined =
+    parsed.data.S3_INTERNAL_ENDPOINT !== undefined &&
+    parsed.data.S3_PUBLIC_ENDPOINT !== undefined &&
+    parsed.data.S3_BUCKET !== undefined &&
+    parsed.data.S3_ACCESS_KEY_ID !== undefined &&
+    parsed.data.S3_SECRET_ACCESS_KEY !== undefined
+      ? {
+          internalEndpoint: parsed.data.S3_INTERNAL_ENDPOINT,
+          publicEndpoint: parsed.data.S3_PUBLIC_ENDPOINT,
+          region: parsed.data.S3_REGION ?? "us-east-1",
+          bucket: parsed.data.S3_BUCKET,
+          accessKeyId: parsed.data.S3_ACCESS_KEY_ID,
+          secretAccessKey: parsed.data.S3_SECRET_ACCESS_KEY,
+          forcePathStyle: parsed.data.S3_FORCE_PATH_STYLE ?? true,
+        }
+      : undefined;
+
   return ok({
     port: parsed.data.PORT,
     appBaseUrl: parsed.data.APP_BASE_URL ?? `http://localhost:${String(parsed.data.PORT)}`,
     databaseUrl: parsed.data.DATABASE_URL,
     smtp,
+    s3,
   });
 }
 

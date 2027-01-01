@@ -4,6 +4,7 @@ import { createApp } from "./http/app";
 import { systemClock } from "./infrastructure/clock";
 import { createDatabaseClient } from "./infrastructure/db/client";
 import { createSmtpEmailSender } from "./infrastructure/email/smtp-email-sender";
+import { createS3ImageStore } from "./infrastructure/storage/s3-image-store";
 import {
   unconfiguredEmailSender,
   unconfiguredImageStore,
@@ -29,12 +30,15 @@ function startServer(): void {
     envResult.value.smtp !== undefined
       ? createSmtpEmailSender(envResult.value.smtp)
       : unconfiguredEmailSender;
+  const s3ImageStore =
+    envResult.value.s3 !== undefined ? createS3ImageStore(envResult.value.s3) : undefined;
+  const imageStore = s3ImageStore ?? unconfiguredImageStore;
 
   const app = createApp({
     db,
     clock: systemClock,
     emailSender,
-    imageStore: unconfiguredImageStore,
+    imageStore,
     appBaseUrl: envResult.value.appBaseUrl,
   });
 
@@ -51,6 +55,7 @@ function startServer(): void {
   const shutdown = (signal: string): void => {
     console.log(`Received ${signal}, shutting down...`);
     server.close(() => {
+      s3ImageStore?.close();
       void db.close().then(() => {
         process.exit(0);
       });

@@ -2,7 +2,7 @@
 
 ## Verification
 
-Start PostgreSQL (`docker compose up -d --wait postgres`) and run `pnpm check` before finishing any change.
+Start PostgreSQL and MinIO (`docker compose up -d --wait postgres minio`) and run `pnpm check` before finishing any change.
 
 ## Architecture & Standards
 

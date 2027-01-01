@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  createImageKey,
+  createMemoryImageKey,
   type Clock,
   type EmailMessage,
   type EmailSender,
@@ -11,6 +11,7 @@ import {
   type StoredImage,
   type StoreImageInput,
 } from "../application/ports";
+import { computePresignWindow } from "../domain/presign-window";
 import { err, ok, type Result } from "../shared/result";
 import { toEpochMs, utcTimestampFromEpochMs, type UtcTimestamp } from "../shared/time";
 
@@ -77,12 +78,10 @@ export function createInMemoryImageStore(): InMemoryImageStore {
       objects.clear();
     },
     putMemoryImage(input: StoreImageInput): Promise<Result<StoredImage, ImageStoreError>> {
-      const keyResult = createImageKey(
-        `memories/${input.authorId}/${input.recipientId}/${randomUUID()}.webp`,
-      );
+      const keyResult = createMemoryImageKey(input.authorId, input.recipientId, randomUUID());
       if (!keyResult.ok) {
         return Promise.resolve(
-          err({ kind: "STORAGE_UNAVAILABLE", message: "Failed to construct image key" }),
+          err({ kind: "INVALID_IMAGE", reason: "Failed to construct valid memory object key" }),
         );
       }
 
@@ -100,9 +99,20 @@ export function createInMemoryImageStore(): InMemoryImageStore {
       return Promise.resolve(ok(undefined));
     },
     presignGetUrl(key: ImageKey, now: UtcTimestamp): Promise<Result<string, ImageStoreError>> {
-      const bucket = Math.floor(toEpochMs(now) / (15 * 60 * 1000));
+      const windowResult = computePresignWindow(now);
+      if (!windowResult.ok) {
+        return Promise.resolve(
+          err({
+            kind: "STORAGE_UNAVAILABLE",
+            message: `Cannot compute presign window for timestamp ${now}`,
+          }),
+        );
+      }
+
       return Promise.resolve(
-        ok(`https://memory-store.local/${encodeURI(key)}?bucket=${String(bucket)}`),
+        ok(
+          `https://memory-store.local/${encodeURI(key)}?bucket=${encodeURIComponent(windowResult.value.bucketStart)}`,
+        ),
       );
     },
   };
