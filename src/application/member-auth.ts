@@ -25,6 +25,7 @@ import {
   type PlainPasswordError,
 } from "../domain/member";
 import type { DatabaseClient } from "../infrastructure/db/client";
+import { extractPgUniqueConstraint } from "../infrastructure/db/pg-errors";
 import { emailVerificationTokens, members, sessions } from "../infrastructure/db/schema";
 import {
   equalizePasswordTiming,
@@ -220,30 +221,6 @@ function hydrateMember(row: MemberRow): Member {
     createdAt: dateToUtcTimestamp(row.createdAt, "created_at"),
     updatedAt: dateToUtcTimestamp(row.updatedAt, "updated_at"),
   };
-}
-
-function getStringProperty(value: unknown, key: string): string | undefined {
-  if (typeof value !== "object" || value === null || !(key in value)) {
-    return undefined;
-  }
-  const prop: unknown = Reflect.get(value, key);
-  return typeof prop === "string" ? prop : undefined;
-}
-
-function extractPgUniqueConstraint(error: unknown): string | undefined {
-  const directCode = getStringProperty(error, "code");
-  if (directCode === "23505") {
-    return getStringProperty(error, "constraint");
-  }
-
-  if (typeof error === "object" && error !== null && "cause" in error) {
-    const cause: unknown = Reflect.get(error, "cause");
-    if (getStringProperty(cause, "code") === "23505") {
-      return getStringProperty(cause, "constraint");
-    }
-  }
-
-  return undefined;
 }
 
 function buildVerificationEmail(

@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createBrandedTransform, createBrandedValidator, type Brand } from "../shared/brand";
 import { err, ok, type Result } from "../shared/result";
@@ -9,10 +8,10 @@ import {
   type PlainDateError,
   type UtcTimestamp,
 } from "../shared/time";
+import { createUuidIdFactory } from "../shared/uuid-id";
 
 export const MINIMUM_MEMBER_AGE_YEARS = 13;
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HANDLE_REGEX = /^[a-z0-9_]+$/;
 const MAX_EMAIL_LENGTH = 254;
 const MIN_HANDLE_LENGTH = 3;
@@ -36,18 +35,10 @@ function hasForbiddenDisplayNameChar(input: string): boolean {
 export type MemberId = Brand<string, "MemberId">;
 export type MemberIdError = "INVALID_MEMBER_ID";
 
-export const createMemberId = createBrandedValidator<string, "MemberId", MemberIdError>((input) => {
-  if (!UUID_REGEX.test(input)) {
-    return err("INVALID_MEMBER_ID");
-  }
-  return ok(input.toLowerCase());
-});
+const memberIdFactory = createUuidIdFactory<"MemberId", MemberIdError>("INVALID_MEMBER_ID");
 
-const brandMemberId = createBrandedTransform<string, string, "MemberId">((id) => id);
-
-export function generateMemberId(): MemberId {
-  return brandMemberId(randomUUID());
-}
+export const createMemberId = memberIdFactory.parse;
+export const generateMemberId = memberIdFactory.generate;
 
 export type EmailAddress = Brand<string, "EmailAddress">;
 export type EmailAddressError = "EMPTY" | "TOO_LONG" | "INVALID_FORMAT";

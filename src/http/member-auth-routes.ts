@@ -1,11 +1,18 @@
 import { createRoute, z, type OpenAPIHono } from "@hono/zod-openapi";
-import type { Context, MiddlewareHandler } from "hono";
+import type { Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { SESSION_TTL_SECONDS, type MemberAuthService } from "../application/member-auth";
 import type { Member } from "../domain/member";
 import { escapeHtml } from "../shared/html";
+import { SESSION_COOKIE_NAME, type SessionAuth } from "./auth-context";
+import {
+  apiErrorBody,
+  apiErrorResponseSchema,
+  validationErrorBody,
+  validationErrorResponseSchema,
+} from "./responses";
 
-export const SESSION_COOKIE_NAME = "alaala_session";
+export { SESSION_COOKIE_NAME };
 
 const emailVerificationSchema = z.discriminatedUnion("status", [
   z.object({
@@ -30,29 +37,6 @@ export const memberResponseSchema = z
     updatedAt: z.string(),
   })
   .openapi("Member");
-
-const fieldErrorSchema = z.object({
-  field: z.string(),
-  code: z.string(),
-});
-
-const validationErrorResponseSchema = z
-  .object({
-    error: z.object({
-      code: z.literal("VALIDATION_FAILED"),
-      fields: z.array(fieldErrorSchema),
-    }),
-  })
-  .openapi("ValidationErrorResponse");
-
-const apiErrorResponseSchema = z
-  .object({
-    error: z.object({
-      code: z.string(),
-      message: z.string(),
-    }),
-  })
-  .openapi("ApiErrorResponse");
 
 const signupRequestSchema = z
   .object({
@@ -416,24 +400,6 @@ function clearSessionCookie(c: Context, cookieSecure: boolean): void {
   deleteCookie(c, SESSION_COOKIE_NAME, baseSessionCookieOptions(cookieSecure));
 }
 
-function apiErrorBody(code: string, message: string) {
-  return {
-    error: {
-      code,
-      message,
-    },
-  };
-}
-
-function validationErrorBody(fields: readonly { readonly field: string; readonly code: string }[]) {
-  return {
-    error: {
-      code: "VALIDATION_FAILED" as const,
-      fields: [...fields],
-    },
-  };
-}
-
 function renderHtmlPage(title: string, bodyContent: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>${escapeHtml(title)} — Alaala</title></head><body><main><h1>${escapeHtml(title)}</h1>${bodyContent}</main></body></html>`;
 }
@@ -441,28 +407,11 @@ function renderHtmlPage(title: string, bodyContent: string): string {
 export function registerMemberAuthRoutes(
   app: OpenAPIHono,
   authService: MemberAuthService,
+  sessionAuth: SessionAuth,
   options: { readonly cookieSecure: boolean },
 ): void {
-  const authenticatedMembers = new WeakMap<Request, Member>();
-
-  const requireAuthMiddleware: MiddlewareHandler = async (c, next) => {
-    const token = getCookie(c, SESSION_COOKIE_NAME);
-    if (token === undefined || token.length === 0) {
-      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
-    }
-
-    const member = await authService.authenticateSession(token);
-    if (member === undefined) {
-      return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
-    }
-
-    authenticatedMembers.set(c.req.raw, member);
-    await next();
-    return undefined;
-  };
-
-  app.use("/api/members/*", requireAuthMiddleware);
-  app.use("/api/auth/verify-email/resend", requireAuthMiddleware);
+  app.use("/api/members/*", sessionAuth.requireAuthMiddleware);
+  app.use("/api/auth/verify-email/resend", sessionAuth.requireAuthMiddleware);
 
   async function revokeSupersededSession(c: Context): Promise<void> {
     const existingToken = getCookie(c, SESSION_COOKIE_NAME);
@@ -538,7 +487,7 @@ export function registerMemberAuthRoutes(
   });
 
   app.openapi(getMeRoute, (c) => {
-    const member = authenticatedMembers.get(c.req.raw);
+    const member = sessionAuth.getAuthenticatedMember(c);
     if (member === undefined) {
       return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
@@ -583,7 +532,7 @@ export function registerMemberAuthRoutes(
   });
 
   app.openapi(resendVerificationRoute, async (c) => {
-    const member = authenticatedMembers.get(c.req.raw);
+    const member = sessionAuth.getAuthenticatedMember(c);
     if (member === undefined) {
       return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
@@ -611,7 +560,7 @@ export function registerMemberAuthRoutes(
   });
 
   app.openapi(patchMeRoute, async (c) => {
-    const member = authenticatedMembers.get(c.req.raw);
+    const member = sessionAuth.getAuthenticatedMember(c);
     if (member === undefined) {
       return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
