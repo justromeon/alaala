@@ -35,7 +35,7 @@ export const unconfiguredEmailSender: EmailSender = {
 };
 
 /**
- * Fail-closed placeholder ImageStore until S3/MinIO + sharp pipeline is wired in issue #5.
+ * Fail-closed placeholder ImageStore used when S3 environment variables are not configured.
  */
 export const unconfiguredImageStore: ImageStore = {
   putMemoryImage(_input: StoreImageInput): Promise<Result<StoredImage, ImageStoreError>> {
