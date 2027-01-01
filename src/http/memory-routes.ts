@@ -1,27 +1,21 @@
 import { createRoute, z, type OpenAPIHono } from "@hono/zod-openapi";
 import type { AuthoredMemoryView, MemoryService } from "../application/memory";
 import { MAX_CAPTION_LENGTH } from "../domain/memory";
-import { MAX_IMAGE_BYTES } from "../infrastructure/storage/image-pipeline";
 import type { SessionAuth } from "./auth-context";
 import {
   apiErrorBody,
   apiErrorResponseSchema,
+  jsonApiErrorContent,
+  jsonValidationErrorContent,
+  memberSummarySchema,
   validationErrorBody,
   validationErrorResponseSchema,
 } from "./responses";
 
-const memoryRecipientSchema = z
-  .object({
-    id: z.string(),
-    handle: z.string(),
-    displayName: z.string(),
-  })
-  .openapi("MemoryRecipientSummary");
-
 const authoredMemorySchema = z
   .object({
     id: z.string(),
-    recipient: memoryRecipientSchema,
+    recipient: memberSummarySchema,
     caption: z.string().nullable(),
     imageUrl: z.string(),
     createdAt: z.string(),
@@ -52,18 +46,6 @@ const deleteMemoryResponseSchema = z
 const friendIdParamSchema = z.object({
   friendId: z.string(),
 });
-
-const jsonApiErrorContent = {
-  "application/json": {
-    schema: apiErrorResponseSchema,
-  },
-};
-
-const jsonValidationErrorContent = {
-  "application/json": {
-    schema: validationErrorResponseSchema,
-  },
-};
 
 const putMemoryRoute = createRoute({
   method: "put",
@@ -270,16 +252,6 @@ export function registerMemoryRoutes(
       rawCaption = rawCaptionEntry;
     }
 
-    if (rawImage.size > MAX_IMAGE_BYTES) {
-      return c.json(
-        apiErrorBody(
-          "IMAGE_TOO_LARGE",
-          `Image exceeds the maximum allowed size of ${String(MAX_IMAGE_BYTES)} bytes.`,
-        ),
-        413,
-      );
-    }
-
     const imageBytes = new Uint8Array(await rawImage.arrayBuffer());
 
     const result = await memoryService.assignOrReplaceMemory({
@@ -326,11 +298,12 @@ export function registerMemoryRoutes(
       }
     }
 
+    const status = result.value.outcome === "created" ? 201 : 200;
     return c.json(
       {
         memory: serializeAuthoredMemory(result.value.memory),
       },
-      result.value.created ? 201 : 200,
+      status,
     );
   });
 

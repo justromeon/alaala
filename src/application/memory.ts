@@ -14,15 +14,17 @@ import {
   replaceMemory,
   type Caption,
   type Memory,
+  type MemoryAuthorizationError,
   type MemoryId,
   type OptionalCaptionError,
 } from "../domain/memory";
-import type { DatabaseClient, DatabaseTransaction } from "../infrastructure/db/client";
+import type { DatabaseClient } from "../infrastructure/db/client";
 import { extractPgUniqueConstraint } from "../infrastructure/db/pg-errors";
 import { friendships, members, memories } from "../infrastructure/db/schema";
 import { err, ok, type Result } from "../shared/result";
 import { toEpochMs, utcTimestampFromEpochMs, type UtcTimestamp } from "../shared/time";
 import {
+  fetchMemberSummaryInTx,
   hydrateFriendship,
   hydrateMemberSummary,
   type MemberSummary,
@@ -46,10 +48,9 @@ export type AssignOrReplaceMemoryInput = {
   readonly imageBytes: Uint8Array;
 };
 
-export type AssignOrReplaceMemorySuccess = {
-  readonly created: boolean;
-  readonly memory: AuthoredMemoryView;
-};
+export type AssignOrReplaceMemorySuccess =
+  | { readonly outcome: "created"; readonly memory: AuthoredMemoryView }
+  | { readonly outcome: "replaced"; readonly memory: AuthoredMemoryView };
 
 export type AssignOrReplaceMemoryError =
   | { readonly kind: "INVALID_RECIPIENT_ID"; readonly code: MemberIdError }
@@ -95,6 +96,26 @@ export type MemoryService = {
 };
 
 type MemoryRow = typeof memories.$inferSelect;
+
+type CommitSuccess =
+  | {
+      readonly outcome: "created";
+      readonly memory: Memory;
+      readonly recipient: MemberSummary;
+      readonly committedAt: UtcTimestamp;
+    }
+  | {
+      readonly outcome: "replaced";
+      readonly memory: Memory;
+      readonly recipient: MemberSummary;
+      readonly supersededImageKey: ImageKey | undefined;
+      readonly committedAt: UtcTimestamp;
+    };
+
+type AuthorizationFailure =
+  { readonly kind: "SELF_MEMORY_NOT_ALLOWED" } | { readonly kind: "NOT_ACCEPTED_FRIEND" };
+
+type CommitOutcome = Result<CommitSuccess, AuthorizationFailure>;
 
 const MAX_MEMORY_UPSERT_ATTEMPTS = 2;
 
@@ -142,6 +163,15 @@ function hydrateMemory(row: MemoryRow): Memory {
   };
 }
 
+function mapMemoryAuthorizationError(error: MemoryAuthorizationError): AuthorizationFailure {
+  switch (error) {
+    case "SELF_MEMORY_NOT_ALLOWED":
+      return { kind: "SELF_MEMORY_NOT_ALLOWED" };
+    case "NOT_ACCEPTED_FRIEND":
+      return { kind: "NOT_ACCEPTED_FRIEND" };
+  }
+}
+
 function mapPresignError(error: ImageStoreError): {
   readonly kind: "STORAGE_UNAVAILABLE";
   readonly message: string;
@@ -157,27 +187,6 @@ function mapPresignError(error: ImageStoreError): {
         message: `Unexpected image size error (${String(error.maxBytes)} bytes) while signing URL`,
       };
   }
-}
-
-async function fetchMemberSummaryInTx(
-  tx: DatabaseTransaction,
-  memberId: MemberId,
-): Promise<MemberSummary> {
-  const rows = await tx
-    .select({
-      id: members.id,
-      handle: members.handle,
-      displayName: members.displayName,
-    })
-    .from(members)
-    .where(eq(members.id, memberId))
-    .limit(1);
-
-  const row = rows[0];
-  if (row === undefined) {
-    throw new Error(`Missing member summary for memory recipient: ${memberId}`);
-  }
-  return hydrateMemberSummary(row);
 }
 
 export function createMemoryUnfriendCleanupHook(deps: {
@@ -279,18 +288,8 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
       }
       const pair = pairResult.value;
 
-      const captionResult = parseOptionalCaption(input.rawCaption);
-      if (!captionResult.ok) {
-        return err({ kind: "INVALID_CAPTION", code: captionResult.error });
-      }
-      const caption = captionResult.value;
-
-      if (input.imageBytes.byteLength === 0) {
-        return err({ kind: "INVALID_IMAGE", reason: "Image file must not be empty" });
-      }
-
-      // Verify Accepted Friendship before running sharp/S3 upload so unauthorized callers
-      // cannot trigger image processing or write objects into storage.
+      // Verify Accepted Friendship before validating payload contents or running sharp/S3 upload
+      // so unauthorized callers consistently receive 403 and cannot trigger image processing.
       const precheckRows = await deps.db.db
         .select()
         .from(friendships)
@@ -310,12 +309,17 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
         recipientId,
       );
       if (!precheckAuth.ok) {
-        switch (precheckAuth.error) {
-          case "SELF_MEMORY_NOT_ALLOWED":
-            return err({ kind: "SELF_MEMORY_NOT_ALLOWED" });
-          case "NOT_ACCEPTED_FRIEND":
-            return err({ kind: "NOT_ACCEPTED_FRIEND" });
-        }
+        return err(mapMemoryAuthorizationError(precheckAuth.error));
+      }
+
+      const captionResult = parseOptionalCaption(input.rawCaption);
+      if (!captionResult.ok) {
+        return err({ kind: "INVALID_CAPTION", code: captionResult.error });
+      }
+      const caption = captionResult.value;
+
+      if (input.imageBytes.byteLength === 0) {
+        return err({ kind: "INVALID_IMAGE", reason: "Image file must not be empty" });
       }
 
       const stored = await deps.imageStore.putMemoryImage({
@@ -328,18 +332,6 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
       }
 
       const uploadedKey = stored.value.key;
-
-      type CommitOutcome = Result<
-        {
-          readonly created: boolean;
-          readonly memory: Memory;
-          readonly recipient: MemberSummary;
-          readonly supersededImageKey: ImageKey | undefined;
-          readonly committedAt: UtcTimestamp;
-        },
-        { readonly kind: "SELF_MEMORY_NOT_ALLOWED" | "NOT_ACCEPTED_FRIEND" }
-      >;
-
       let commitOutcome: CommitOutcome | undefined;
 
       for (let attempt = 0; attempt < MAX_MEMORY_UPSERT_ATTEMPTS; attempt += 1) {
@@ -363,12 +355,7 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
               friendshipRows[0] === undefined ? undefined : hydrateFriendship(friendshipRows[0]);
             const auth = authorizeMemoryAssignment(currentFriendship, input.actorId, recipientId);
             if (!auth.ok) {
-              switch (auth.error) {
-                case "SELF_MEMORY_NOT_ALLOWED":
-                  return err({ kind: "SELF_MEMORY_NOT_ALLOWED" });
-                case "NOT_ACCEPTED_FRIEND":
-                  return err({ kind: "NOT_ACCEPTED_FRIEND" });
-              }
+              return err(mapMemoryAuthorizationError(auth.error));
             }
 
             const existingRows = await tx
@@ -403,7 +390,7 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
 
               const recipient = await fetchMemberSummaryInTx(tx, recipientId);
               return ok({
-                created: false,
+                outcome: "replaced",
                 memory: replaced.memory,
                 recipient,
                 supersededImageKey: replaced.supersededImageKey,
@@ -413,22 +400,18 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
 
             const created = createMemory({
               id: generateMemoryId(),
-              authorId: input.actorId,
-              recipientId,
+              assignment: auth.value,
               imageKey: uploadedKey,
               caption,
               now,
             });
-            if (!created.ok) {
-              return err({ kind: "SELF_MEMORY_NOT_ALLOWED" });
-            }
 
             await tx.insert(memories).values({
-              id: created.value.id,
-              authorId: created.value.authorId,
-              recipientId: created.value.recipientId,
-              imageKey: created.value.imageKey,
-              caption: created.value.caption ?? null,
+              id: created.id,
+              authorId: created.authorId,
+              recipientId: created.recipientId,
+              imageKey: created.imageKey,
+              caption: created.caption ?? null,
               hiddenAt: null,
               createdAt: nowDate,
               updatedAt: nowDate,
@@ -436,10 +419,9 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
 
             const recipient = await fetchMemberSummaryInTx(tx, recipientId);
             return ok({
-              created: true,
-              memory: created.value,
+              outcome: "created",
+              memory: created,
               recipient,
-              supersededImageKey: undefined,
               committedAt: now,
             });
           });
@@ -468,7 +450,10 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
         return commitOutcome;
       }
 
-      if (commitOutcome.value.supersededImageKey !== undefined) {
+      if (
+        commitOutcome.value.outcome === "replaced" &&
+        commitOutcome.value.supersededImageKey !== undefined
+      ) {
         await bestEffortDeleteObject(commitOutcome.value.supersededImageKey);
       }
 
@@ -481,7 +466,7 @@ export function createMemoryService(deps: MemoryServiceDeps): MemoryService {
       }
 
       return ok({
-        created: commitOutcome.value.created,
+        outcome: commitOutcome.value.outcome,
         memory: {
           id: commitOutcome.value.memory.id,
           recipient: commitOutcome.value.recipient,

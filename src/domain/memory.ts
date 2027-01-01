@@ -1,4 +1,8 @@
-import { createBrandedValidator, type Brand } from "../shared/brand";
+import type { Brand } from "../shared/brand";
+import {
+  createConstrainedTextValidator,
+  type ConstrainedTextError,
+} from "../shared/constrained-text";
 import { err, ok, type Result } from "../shared/result";
 import type { UtcTimestamp } from "../shared/time";
 import { createUuidIdFactory } from "../shared/uuid-id";
@@ -17,38 +21,12 @@ export const createMemoryId = memoryIdFactory.parse;
 export const generateMemoryId = memoryIdFactory.generate;
 
 export type Caption = Brand<string, "Caption">;
-export type CaptionError = "EMPTY" | "TOO_LONG" | "INVALID_CHARACTERS";
+export type CaptionError = ConstrainedTextError;
 export type OptionalCaptionError = Exclude<CaptionError, "EMPTY">;
 
-function normalizeCaptionNewlines(input: string): string {
-  return input.replaceAll("\r\n", "\n");
-}
-
-function hasForbiddenCaptionChar(input: string): boolean {
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if ((code <= 0x1f && code !== 0x0a) || code === 0x7f || code === 0x2028 || code === 0x2029) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export const createCaption = createBrandedValidator<string, "Caption", CaptionError>((input) => {
-  const normalizedNewlines = normalizeCaptionNewlines(input);
-  if (hasForbiddenCaptionChar(normalizedNewlines)) {
-    return err("INVALID_CHARACTERS");
-  }
-
-  const trimmed = normalizedNewlines.trim();
-  if (trimmed.length === 0) {
-    return err("EMPTY");
-  }
-  if (trimmed.length > MAX_CAPTION_LENGTH) {
-    return err("TOO_LONG");
-  }
-
-  return ok(trimmed);
+export const createCaption = createConstrainedTextValidator<"Caption">({
+  maxLength: MAX_CAPTION_LENGTH,
+  allowMultiline: true,
 });
 
 export function parseOptionalCaption(
@@ -103,13 +81,19 @@ export type Memory = {
   readonly updatedAt: UtcTimestamp;
 };
 
+export type AuthorizedMemoryAssignment = {
+  readonly friendship: AcceptedFriendship;
+  readonly authorId: MemberId;
+  readonly recipientId: MemberId;
+};
+
 export type MemoryAuthorizationError = "SELF_MEMORY_NOT_ALLOWED" | "NOT_ACCEPTED_FRIEND";
 
 export function authorizeMemoryAssignment(
   friendship: Friendship | undefined,
   authorId: MemberId,
   recipientId: MemberId,
-): Result<AcceptedFriendship, MemoryAuthorizationError> {
+): Result<AuthorizedMemoryAssignment, MemoryAuthorizationError> {
   if (authorId === recipientId) {
     return err("SELF_MEMORY_NOT_ALLOWED");
   }
@@ -124,7 +108,7 @@ export function authorizeMemoryAssignment(
 
   switch (friendship.status) {
     case "accepted":
-      return ok(friendship);
+      return ok({ friendship, authorId, recipientId });
     case "pending":
     case "declined":
     case "cancelled":
@@ -134,30 +118,23 @@ export function authorizeMemoryAssignment(
 
 export type CreateMemoryInput = {
   readonly id: MemoryId;
-  readonly authorId: MemberId;
-  readonly recipientId: MemberId;
+  readonly assignment: AuthorizedMemoryAssignment;
   readonly imageKey: ImageKey;
   readonly caption: Caption | undefined;
   readonly now: UtcTimestamp;
 };
 
-export type CreateMemoryError = "SELF_MEMORY_NOT_ALLOWED";
-
-export function createMemory(input: CreateMemoryInput): Result<Memory, CreateMemoryError> {
-  if (input.authorId === input.recipientId) {
-    return err("SELF_MEMORY_NOT_ALLOWED");
-  }
-
-  return ok({
+export function createMemory(input: CreateMemoryInput): Memory {
+  return {
     id: input.id,
-    authorId: input.authorId,
-    recipientId: input.recipientId,
+    authorId: input.assignment.authorId,
+    recipientId: input.assignment.recipientId,
     imageKey: input.imageKey,
     caption: input.caption,
     visibility: createVisibleMemoryState(),
     createdAt: input.now,
     updatedAt: input.now,
-  });
+  };
 }
 
 export type ReplaceMemoryInput = {

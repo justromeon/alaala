@@ -272,7 +272,7 @@ describe("Memory assignment, replacement, deletion, and author management", () =
       });
       expect(unauthRes.status).toBe(401);
 
-      // Non-friend -> 403
+      // Non-friend -> 403 (even with invalid caption or oversized image, auth fails first)
       const nonFriendRes = await app.request(`/api/friendships/${bob.id}/memory`, {
         method: "PUT",
         headers: { cookie: alice.cookie },
@@ -280,6 +280,19 @@ describe("Memory assignment, replacement, deletion, and author management", () =
       });
       expect(nonFriendRes.status).toBe(403);
       expect(await nonFriendRes.json()).toMatchObject({
+        error: { code: "NOT_ACCEPTED_FRIEND" },
+      });
+
+      const nonFriendInvalidPayloadRes = await app.request(`/api/friendships/${bob.id}/memory`, {
+        method: "PUT",
+        headers: { cookie: alice.cookie },
+        body: buildMemoryFormData({
+          imageBytes: new Uint8Array(MAX_IMAGE_BYTES + 1),
+          caption: "x".repeat(MAX_CAPTION_LENGTH + 1),
+        }),
+      });
+      expect(nonFriendInvalidPayloadRes.status).toBe(403);
+      expect(await nonFriendInvalidPayloadRes.json()).toMatchObject({
         error: { code: "NOT_ACCEPTED_FRIEND" },
       });
 

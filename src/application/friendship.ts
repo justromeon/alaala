@@ -236,7 +236,7 @@ export function hydrateFriendship(row: FriendshipRow): Friendship {
   }
 }
 
-async function fetchMemberSummaryInTx(
+export async function fetchMemberSummaryInTx(
   tx: DatabaseTransaction,
   memberId: MemberId,
 ): Promise<MemberSummary> {

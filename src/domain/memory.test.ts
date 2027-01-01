@@ -118,7 +118,7 @@ describe("Caption and parseOptionalCaption", () => {
   it("treats undefined or blank optional captions as absent while still rejecting invalid chars or >200 chars", () => {
     expect(parseOptionalCaption(undefined)).toEqual({ ok: true, value: undefined });
     expect(parseOptionalCaption("")).toEqual({ ok: true, value: undefined });
-    expect(parseOptionalCaption("   \r\n  ")).toEqual({ ok: true, value: undefined });
+    expect(parseOptionalCaption("  \t \r\n  ")).toEqual({ ok: true, value: undefined });
     expect(parseOptionalCaption("  Sunset over Manila Bay  ")).toEqual({
       ok: true,
       value: "Sunset over Manila Bay",
@@ -139,7 +139,7 @@ describe("Caption and parseOptionalCaption", () => {
       .array(safeCharArb, { minLength: 1, maxLength: MAX_CAPTION_LENGTH })
       .map((chars) => chars.join(""))
       .filter((s) => s.trim().length >= 1 && s.trim().length <= MAX_CAPTION_LENGTH);
-    const padArb = fc.constantFrom("", " ", "  ", "\n", "\r\n");
+    const padArb = fc.constantFrom("", " ", "  ", "\t", "\n", "\r\n");
 
     await fc.assert(
       fc.property(padArb, validBodyArb, padArb, (lead, body, trail) => {
@@ -179,11 +179,11 @@ describe("authorizeMemoryAssignment", () => {
 
     expect(authorizeMemoryAssignment(accepted, ALICE_ID, BOB_ID)).toEqual({
       ok: true,
-      value: accepted,
+      value: { friendship: accepted, authorId: ALICE_ID, recipientId: BOB_ID },
     });
     expect(authorizeMemoryAssignment(accepted, BOB_ID, ALICE_ID)).toEqual({
       ok: true,
-      value: accepted,
+      value: { friendship: accepted, authorId: BOB_ID, recipientId: ALICE_ID },
     });
 
     expect(authorizeMemoryAssignment(undefined, ALICE_ID, BOB_ID)).toEqual({
@@ -214,45 +214,38 @@ describe("authorizeMemoryAssignment", () => {
 });
 
 describe("createMemory and replaceMemory", () => {
-  it("creates a visible Memory for distinct members and rejects self-assignment", () => {
+  it("creates a visible Memory from an AuthorizedMemoryAssignment", () => {
     const id = generateMemoryId();
     const key1 = mustImageKey(`memories/${ALICE_ID}/${BOB_ID}/img-1.webp`);
     const caption = mustCaption("Coffee after finals");
-
-    expect(
-      createMemory({
-        id,
-        authorId: ALICE_ID,
-        recipientId: ALICE_ID,
-        imageKey: key1,
-        caption,
-        now: T1,
-      }),
-    ).toEqual({
-      ok: false,
-      error: "SELF_MEMORY_NOT_ALLOWED",
+    const pendingRes = createPendingFriendship({
+      id: generateFriendshipId(),
+      requesterId: ALICE_ID,
+      addresseeId: BOB_ID,
+      now: T1,
     });
+    if (!pendingRes.ok) throw new Error("Expected pending friendship");
+    const acceptedRes = acceptFriendship(pendingRes.value, BOB_ID, T1);
+    if (!acceptedRes.ok) throw new Error("Expected accepted friendship");
+    const assignmentRes = authorizeMemoryAssignment(acceptedRes.value, ALICE_ID, BOB_ID);
+    if (!assignmentRes.ok) throw new Error("Expected authorized memory assignment");
 
     const created = createMemory({
       id,
-      authorId: ALICE_ID,
-      recipientId: BOB_ID,
+      assignment: assignmentRes.value,
       imageKey: key1,
       caption,
       now: T1,
     });
     expect(created).toEqual({
-      ok: true,
-      value: {
-        id,
-        authorId: ALICE_ID,
-        recipientId: BOB_ID,
-        imageKey: key1,
-        caption,
-        visibility: createVisibleMemoryState(),
-        createdAt: T1,
-        updatedAt: T1,
-      },
+      id,
+      authorId: ALICE_ID,
+      recipientId: BOB_ID,
+      imageKey: key1,
+      caption,
+      visibility: createVisibleMemoryState(),
+      createdAt: T1,
+      updatedAt: T1,
     });
   });
 

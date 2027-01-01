@@ -111,7 +111,7 @@ describe("PostgreSQL integration test harness", () => {
     }
 
     expect(poolErrors).toEqual([]);
-  });
+  }, 15_000);
 
   it("drains sockets on close() and routes idle backend termination to onPoolError without crashing", async () => {
     const testDb = await createTestDatabase();

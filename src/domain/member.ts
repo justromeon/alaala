@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { createBrandedTransform, createBrandedValidator, type Brand } from "../shared/brand";
+import {
+  createConstrainedTextValidator,
+  type ConstrainedTextError,
+} from "../shared/constrained-text";
 import { err, ok, type Result } from "../shared/result";
 import {
   createPlainDate,
@@ -21,16 +25,6 @@ const MIN_PASSWORD_LENGTH = 8;
 export const MAX_PASSWORD_LENGTH = 128;
 
 const emailSchema = z.email();
-
-function hasForbiddenDisplayNameChar(input: string): boolean {
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export type MemberId = Brand<string, "MemberId">;
 export type MemberIdError = "INVALID_MEMBER_ID";
@@ -77,23 +71,12 @@ export const createHandle = createBrandedValidator<string, "Handle", HandleError
 });
 
 export type DisplayName = Brand<string, "DisplayName">;
-export type DisplayNameError = "EMPTY" | "TOO_LONG" | "INVALID_CHARACTERS";
+export type DisplayNameError = ConstrainedTextError;
 
-export const createDisplayName = createBrandedValidator<string, "DisplayName", DisplayNameError>(
-  (input) => {
-    if (hasForbiddenDisplayNameChar(input)) {
-      return err("INVALID_CHARACTERS");
-    }
-    const trimmed = input.trim();
-    if (trimmed.length === 0) {
-      return err("EMPTY");
-    }
-    if (trimmed.length > MAX_DISPLAY_NAME_LENGTH) {
-      return err("TOO_LONG");
-    }
-    return ok(trimmed);
-  },
-);
+export const createDisplayName = createConstrainedTextValidator<"DisplayName">({
+  maxLength: MAX_DISPLAY_NAME_LENGTH,
+  allowMultiline: false,
+});
 
 export type PlainPassword = Brand<string, "PlainPassword">;
 export type PlainPasswordError = "TOO_SHORT" | "TOO_LONG";
