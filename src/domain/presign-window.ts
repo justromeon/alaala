@@ -1,4 +1,4 @@
-import { err, ok, type Result } from "../../shared/result";
+import { err, ok, type Result } from "../shared/result";
 import {
   addMilliseconds,
   createSeconds,
@@ -7,7 +7,7 @@ import {
   utcTimestampFromEpochMs,
   type Seconds,
   type UtcTimestamp,
-} from "../../shared/time";
+} from "../shared/time";
 
 function mustSeconds(value: number): Seconds {
   const result = createSeconds(value);
@@ -19,8 +19,8 @@ function mustSeconds(value: number): Seconds {
 
 export const PRESIGN_BUCKET_SECONDS = mustSeconds(15 * 60);
 export const PRESIGN_TTL_SECONDS = mustSeconds(30 * 60);
-export const PRESIGN_BUCKET_MS = secondsToMilliseconds(PRESIGN_BUCKET_SECONDS);
-export const PRESIGN_TTL_MS = secondsToMilliseconds(PRESIGN_TTL_SECONDS);
+const PRESIGN_BUCKET_MS = secondsToMilliseconds(PRESIGN_BUCKET_SECONDS);
+const PRESIGN_TTL_MS = secondsToMilliseconds(PRESIGN_TTL_SECONDS);
 
 export const CACHE_CONTROL_PRIVATE_BUCKET = `private, max-age=${String(PRESIGN_BUCKET_SECONDS)}`;
 

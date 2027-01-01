@@ -6,7 +6,7 @@ import {
   utcTimestampFromEpochMs,
   type Seconds,
   type UtcTimestamp,
-} from "../../shared/time";
+} from "../shared/time";
 import {
   CACHE_CONTROL_PRIVATE_BUCKET,
   PRESIGN_BUCKET_SECONDS,

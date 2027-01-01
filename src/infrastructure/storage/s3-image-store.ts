@@ -7,17 +7,17 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
-  createImageKey,
+  createMemoryImageKey,
   type ImageKey,
   type ImageStore,
   type ImageStoreError,
   type StoredImage,
   type StoreImageInput,
 } from "../../application/ports";
+import { CACHE_CONTROL_PRIVATE_BUCKET, computePresignWindow } from "../../domain/presign-window";
 import { err, ok, type Result } from "../../shared/result";
 import { toEpochMs, type UtcTimestamp } from "../../shared/time";
 import { processMemoryImage } from "./image-pipeline";
-import { CACHE_CONTROL_PRIVATE_BUCKET, computePresignWindow } from "./presign-window";
 
 export type S3ImageStoreConfig = {
   readonly internalEndpoint: string;
@@ -29,18 +29,30 @@ export type S3ImageStoreConfig = {
   readonly forcePathStyle?: boolean;
 };
 
+export type S3ClientOptions = {
+  readonly endpoint: string;
+  readonly region: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly forcePathStyle: boolean;
+};
+
 export type S3ImageStore = ImageStore & {
   readonly close: () => void;
 };
 
-function isSafeKeySegment(segment: string): boolean {
-  return (
-    segment.length > 0 &&
-    !segment.includes("/") &&
-    !segment.includes("\\") &&
-    !segment.includes("..") &&
-    !/\s/.test(segment)
-  );
+export function createS3Client(options: S3ClientOptions): S3Client {
+  return new S3Client({
+    endpoint: options.endpoint,
+    region: options.region,
+    credentials: {
+      accessKeyId: options.accessKeyId,
+      secretAccessKey: options.secretAccessKey,
+    },
+    forcePathStyle: options.forcePathStyle,
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
+  });
 }
 
 function formatStorageError(cause: unknown, fallback: string): string {
@@ -49,47 +61,32 @@ function formatStorageError(cause: unknown, fallback: string): string {
 
 export function createS3ImageStore(config: S3ImageStoreConfig): S3ImageStore {
   const forcePathStyle = config.forcePathStyle ?? true;
-  const credentials = {
-    accessKeyId: config.accessKeyId,
-    secretAccessKey: config.secretAccessKey,
-  };
 
-  const internalClient = new S3Client({
+  const internalClient = createS3Client({
     endpoint: config.internalEndpoint,
     region: config.region,
-    credentials,
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
     forcePathStyle,
-    requestChecksumCalculation: "WHEN_REQUIRED",
-    responseChecksumValidation: "WHEN_REQUIRED",
   });
 
-  const publicClient = new S3Client({
+  const publicClient = createS3Client({
     endpoint: config.publicEndpoint,
     region: config.region,
-    credentials,
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
     forcePathStyle,
-    requestChecksumCalculation: "WHEN_REQUIRED",
-    responseChecksumValidation: "WHEN_REQUIRED",
   });
 
   let closed = false;
 
   return {
     async putMemoryImage(input: StoreImageInput): Promise<Result<StoredImage, ImageStoreError>> {
-      if (!isSafeKeySegment(input.authorId) || !isSafeKeySegment(input.recipientId)) {
-        return err({
-          kind: "INVALID_IMAGE",
-          reason: "Invalid authorId or recipientId for memory object key",
-        });
-      }
-
-      const keyResult = createImageKey(
-        `memories/${input.authorId}/${input.recipientId}/${randomUUID()}.webp`,
-      );
+      const keyResult = createMemoryImageKey(input.authorId, input.recipientId, randomUUID());
       if (!keyResult.ok) {
         return err({
           kind: "INVALID_IMAGE",
-          reason: "Failed to construct valid memory object key",
+          reason: "Invalid authorId or recipientId for memory object key",
         });
       }
 

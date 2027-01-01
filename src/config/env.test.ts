@@ -119,6 +119,9 @@ describe("parseEnv", () => {
     expect(
       parseEnv({ ...base, ...validS3, S3_PUBLIC_ENDPOINT: "https://cdn.example.com?foo=1" }).ok,
     ).toBe(false);
+    expect(
+      parseEnv({ ...base, ...validS3, S3_INTERNAL_ENDPOINT: "http://user:pass@minio:9000" }).ok,
+    ).toBe(false);
     expect(parseEnv({ ...base, ...validS3, S3_FORCE_PATH_STYLE: "yes" }).ok).toBe(false);
   });
 });

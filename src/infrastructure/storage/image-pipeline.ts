@@ -8,6 +8,11 @@ const WEBP_QUALITY = 82;
 
 export type SupportedImageFormat = "jpeg" | "png" | "webp";
 
+export type ImagePipelineError = Extract<
+  ImageStoreError,
+  { readonly kind: "INVALID_IMAGE" | "IMAGE_TOO_LARGE" }
+>;
+
 export type ProcessedImage = {
   readonly bytes: Uint8Array;
   readonly contentType: "image/webp";
@@ -53,7 +58,7 @@ export function detectImageFormat(bytes: Uint8Array): SupportedImageFormat | und
 
 export async function processMemoryImage(
   bytes: Uint8Array,
-): Promise<Result<ProcessedImage, ImageStoreError>> {
+): Promise<Result<ProcessedImage, ImagePipelineError>> {
   if (bytes.byteLength > MAX_IMAGE_BYTES) {
     return err({
       kind: "IMAGE_TOO_LARGE",
@@ -78,7 +83,8 @@ export async function processMemoryImage(
       });
     }
 
-    // `.rotate()` applies EXIF orientation to pixels; omitting `.keepMetadata()` strips all
+    // `.rotate()` applies EXIF orientation to pixels, `.toColorspace("srgb")` normalizes
+    // wide-gamut photos before metadata stripping, and omitting `.keepMetadata()` strips all
     // EXIF (including GPS), XMP, and IPTC metadata during WebP re-encoding.
     const { data, info } = await sharp(bytes, { failOn: "error" })
       .rotate()
@@ -88,6 +94,7 @@ export async function processMemoryImage(
         fit: "inside",
         withoutEnlargement: true,
       })
+      .toColorspace("srgb")
       .webp({ quality: WEBP_QUALITY })
       .toBuffer({ resolveWithObject: true });
 

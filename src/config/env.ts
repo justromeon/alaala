@@ -18,6 +18,8 @@ export function normalizeAppBaseUrl(raw: string): Result<string, "INVALID_BASE_U
     const parsed = new URL(raw);
     if (
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
       parsed.search.length > 0 ||
       parsed.hash.length > 0
     ) {
