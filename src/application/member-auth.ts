@@ -56,6 +56,7 @@ import {
   type Seconds,
   type UtcTimestamp,
 } from "../shared/time";
+import { provisionDefaultBirthdayInTx, syncDefaultBirthdayDateInTx } from "./occasion";
 import type { Clock, EmailSender } from "./ports";
 
 function mustSeconds(value: number): Seconds {
@@ -436,6 +437,13 @@ async function persistNewMemberAccount(
         updatedAt: nowDate,
       });
 
+      await provisionDefaultBirthdayInTx(tx, {
+        hostId: params.memberId,
+        displayName,
+        birthdate,
+        now: params.now,
+      });
+
       await tx.insert(sessions).values({
         id: randomUUID(),
         memberId: params.memberId,
@@ -786,18 +794,36 @@ async function updateMemberProfile(
   }
 
   const { displayName, birthdate, timezone } = validated.value;
-  const updatedRows = await deps.db.db
-    .update(members)
-    .set({
-      ...(displayName !== undefined ? { displayName } : {}),
-      ...(birthdate !== undefined ? { birthdate } : {}),
-      ...(timezone !== undefined ? { timezone } : {}),
-      updatedAt: new Date(toEpochMs(now)),
-    })
-    .where(eq(members.id, member.id))
-    .returning();
+  const nowDate = new Date(toEpochMs(now));
 
-  const updatedRow = updatedRows[0];
+  const updatedRow = await deps.db.db.transaction(async (tx) => {
+    const updatedRows = await tx
+      .update(members)
+      .set({
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(birthdate !== undefined ? { birthdate } : {}),
+        ...(timezone !== undefined ? { timezone } : {}),
+        updatedAt: nowDate,
+      })
+      .where(eq(members.id, member.id))
+      .returning();
+
+    const row = updatedRows[0];
+    if (row === undefined) {
+      return undefined;
+    }
+
+    if (birthdate !== undefined) {
+      await syncDefaultBirthdayDateInTx(tx, {
+        hostId: member.id,
+        birthdate,
+        now,
+      });
+    }
+
+    return row;
+  });
+
   if (updatedRow === undefined) {
     return err({ kind: "MEMBER_NOT_FOUND" });
   }
