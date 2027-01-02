@@ -1,8 +1,17 @@
 import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { SmtpEmailSenderConfig } from "../infrastructure/email/smtp-email-sender";
+import {
+  createRsvpSigningSecret,
+  MIN_RSVP_SIGNING_SECRET_LENGTH,
+  type RsvpSigningSecret,
+} from "../infrastructure/security/rsvp-token";
 import type { S3ImageStoreConfig } from "../infrastructure/storage/s3-image-store";
 import { err, ok, type Result } from "../shared/result";
+import { createSeconds, type Seconds } from "../shared/time";
+
+const DEFAULT_POLL_INTERVAL_SECONDS = 60;
+const MAX_POLL_INTERVAL_SECONDS = 86_400;
 
 const postgresUrlSchema = z.string().refine((value) => {
   try {
@@ -57,6 +66,38 @@ function createPortSchema(envName: string) {
     });
 }
 
+function mustSeconds(value: number): Seconds {
+  const parsed = createSeconds(value);
+  if (!parsed.ok) {
+    throw new Error(`Invalid seconds constant: ${String(value)}`);
+  }
+  return parsed.value;
+}
+
+const pollIntervalSecondsSchema = z
+  .string()
+  .regex(
+    /^\d+$/,
+    `REMINDER_WORKER_POLL_INTERVAL_SECONDS must be an integer between 1 and ${String(MAX_POLL_INTERVAL_SECONDS)}`,
+  )
+  .transform((value) => Number(value))
+  .refine(
+    (seconds) => Number.isInteger(seconds) && seconds >= 1 && seconds <= MAX_POLL_INTERVAL_SECONDS,
+    {
+      error: `REMINDER_WORKER_POLL_INTERVAL_SECONDS must be an integer between 1 and ${String(MAX_POLL_INTERVAL_SECONDS)}`,
+    },
+  )
+  .transform((seconds) => mustSeconds(seconds));
+
+const rsvpSigningSecretSchema = z.string().superRefine((value, ctx) => {
+  if (!createRsvpSigningSecret(value).ok) {
+    ctx.addIssue({
+      code: "custom",
+      message: `RSVP_SIGNING_SECRET must be at least ${String(MIN_RSVP_SIGNING_SECRET_LENGTH)} characters`,
+    });
+  }
+});
+
 const booleanEnvSchema = z.enum(["true", "false"]).transform((value) => value === "true");
 
 const rawEnvObjectSchema = z.object({
@@ -76,6 +117,9 @@ const rawEnvObjectSchema = z.object({
   S3_ACCESS_KEY_ID: z.string().min(1).optional(),
   S3_SECRET_ACCESS_KEY: z.string().min(1).optional(),
   S3_FORCE_PATH_STYLE: booleanEnvSchema.optional(),
+  RSVP_SIGNING_SECRET: rsvpSigningSecretSchema.optional(),
+  REMINDER_WORKER_IN_PROCESS: booleanEnvSchema.optional(),
+  REMINDER_WORKER_POLL_INTERVAL_SECONDS: pollIntervalSecondsSchema.optional(),
 });
 
 type ParsedEnvData = z.infer<typeof rawEnvObjectSchema>;
@@ -140,9 +184,20 @@ function validateS3Env(data: ParsedEnvData, ctx: z.RefinementCtx): void {
   }
 }
 
+function validateReminderWorkerEnv(data: ParsedEnvData, ctx: z.RefinementCtx): void {
+  if (data.REMINDER_WORKER_IN_PROCESS === true && data.RSVP_SIGNING_SECRET === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["RSVP_SIGNING_SECRET"],
+      message: "RSVP_SIGNING_SECRET must be set when REMINDER_WORKER_IN_PROCESS is true",
+    });
+  }
+}
+
 const envSchema = rawEnvObjectSchema.superRefine((data, ctx) => {
   validateSmtpEnv(data, ctx);
   validateS3Env(data, ctx);
+  validateReminderWorkerEnv(data, ctx);
 });
 
 function buildSmtpConfig(data: ParsedEnvData): SmtpEmailSenderConfig | undefined {
@@ -188,12 +243,27 @@ function buildS3Config(data: ParsedEnvData): S3ImageStoreConfig | undefined {
   };
 }
 
+export type ReminderWorkerEnv = {
+  readonly inProcess: boolean;
+  readonly pollIntervalSeconds: Seconds;
+};
+
 export type AppEnv = {
   readonly port: number;
   readonly appBaseUrl: string;
   readonly databaseUrl: string;
   readonly smtp: SmtpEmailSenderConfig | undefined;
   readonly s3: S3ImageStoreConfig | undefined;
+  readonly rsvpSigningSecret: RsvpSigningSecret | undefined;
+  readonly reminderWorker: ReminderWorkerEnv;
+};
+
+export type WorkerEnv = {
+  readonly appBaseUrl: string;
+  readonly databaseUrl: string;
+  readonly smtp: SmtpEmailSenderConfig | undefined;
+  readonly rsvpSigningSecret: RsvpSigningSecret;
+  readonly pollIntervalSeconds: Seconds;
 };
 
 export type EnvParseError = {
@@ -227,12 +297,57 @@ export function parseEnv(
     });
   }
 
+  let rsvpSigningSecret: RsvpSigningSecret | undefined;
+  if (parsed.data.RSVP_SIGNING_SECRET !== undefined) {
+    const secretResult = createRsvpSigningSecret(parsed.data.RSVP_SIGNING_SECRET);
+    if (!secretResult.ok) {
+      return err({
+        kind: "INVALID_ENV",
+        issues: [
+          `RSVP_SIGNING_SECRET: RSVP_SIGNING_SECRET must be at least ${String(MIN_RSVP_SIGNING_SECRET_LENGTH)} characters`,
+        ],
+      });
+    }
+    rsvpSigningSecret = secretResult.value;
+  }
+
   return ok({
     port: parsed.data.PORT,
     appBaseUrl: parsed.data.APP_BASE_URL ?? `http://localhost:${String(parsed.data.PORT)}`,
     databaseUrl: parsed.data.DATABASE_URL,
     smtp: buildSmtpConfig(parsed.data),
     s3: buildS3Config(parsed.data),
+    rsvpSigningSecret,
+    reminderWorker: {
+      inProcess: parsed.data.REMINDER_WORKER_IN_PROCESS ?? false,
+      pollIntervalSeconds:
+        parsed.data.REMINDER_WORKER_POLL_INTERVAL_SECONDS ??
+        mustSeconds(DEFAULT_POLL_INTERVAL_SECONDS),
+    },
+  });
+}
+
+export function parseWorkerEnv(
+  raw: Readonly<Record<string, string | undefined>>,
+): Result<WorkerEnv, EnvParseError> {
+  const parsed = parseEnv(raw);
+  if (!parsed.ok) {
+    return parsed;
+  }
+
+  if (parsed.value.rsvpSigningSecret === undefined) {
+    return err({
+      kind: "INVALID_ENV",
+      issues: ["RSVP_SIGNING_SECRET: RSVP_SIGNING_SECRET is required for the reminder worker"],
+    });
+  }
+
+  return ok({
+    appBaseUrl: parsed.value.appBaseUrl,
+    databaseUrl: parsed.value.databaseUrl,
+    smtp: parsed.value.smtp,
+    rsvpSigningSecret: parsed.value.rsvpSigningSecret,
+    pollIntervalSeconds: parsed.value.reminderWorker.pollIntervalSeconds,
   });
 }
 

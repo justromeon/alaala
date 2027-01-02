@@ -1,14 +1,50 @@
 import { serve } from "@hono/node-server";
-import { loadDotEnvIfPresent, parseEnv } from "./config/env";
+import { startReminderWorkerLoop, type ReminderWorkerLoop } from "./application/reminder-worker";
+import { loadDotEnvIfPresent, parseEnv, type AppEnv } from "./config/env";
 import { createApp } from "./http/app";
 import { systemClock } from "./infrastructure/clock";
-import { createDatabaseClient } from "./infrastructure/db/client";
+import { createDatabaseClient, type DatabaseClient } from "./infrastructure/db/client";
 import { createSmtpEmailSender } from "./infrastructure/email/smtp-email-sender";
 import { createS3ImageStore } from "./infrastructure/storage/s3-image-store";
 import {
   unconfiguredEmailSender,
   unconfiguredImageStore,
 } from "./infrastructure/unconfigured-adapters";
+import type { EmailSender } from "./application/ports";
+import { secondsToMilliseconds } from "./shared/time";
+
+function maybeStartInProcessReminderWorker(
+  env: AppEnv,
+  db: DatabaseClient,
+  emailSender: EmailSender,
+): ReminderWorkerLoop | undefined {
+  if (!env.reminderWorker.inProcess || env.rsvpSigningSecret === undefined) {
+    return undefined;
+  }
+
+  console.log(
+    `In-process reminder worker enabled (poll interval: ${String(env.reminderWorker.pollIntervalSeconds)}s)`,
+  );
+
+  return startReminderWorkerLoop({
+    db,
+    clock: systemClock,
+    emailSender,
+    appBaseUrl: env.appBaseUrl,
+    rsvpSigningSecret: env.rsvpSigningSecret,
+    pollIntervalMs: secondsToMilliseconds(env.reminderWorker.pollIntervalSeconds),
+    onTickComplete: (summary) => {
+      if (summary.dueOccasions > 0 || summary.failed > 0) {
+        console.log(
+          `In-process reminder tick at ${summary.evaluatedAt}: due=${String(summary.dueOccasions)} sent=${String(summary.sent)} failed=${String(summary.failed)}`,
+        );
+      }
+    },
+    onTickError: (error) => {
+      console.error("In-process reminder worker tick failed:", error);
+    },
+  });
+}
 
 function startServer(): void {
   loadDotEnvIfPresent();
@@ -42,6 +78,8 @@ function startServer(): void {
     appBaseUrl: envResult.value.appBaseUrl,
   });
 
+  const reminderLoop = maybeStartInProcessReminderWorker(envResult.value, db, emailSender);
+
   const server = serve(
     {
       fetch: app.fetch,
@@ -52,13 +90,22 @@ function startServer(): void {
     },
   );
 
+  let shuttingDown = false;
   const shutdown = (signal: string): void => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     console.log(`Received ${signal}, shutting down...`);
     server.close(() => {
-      s3ImageStore?.close();
-      void db.close().then(() => {
-        process.exit(0);
-      });
+      void (reminderLoop?.stop() ?? Promise.resolve())
+        .then(() => {
+          s3ImageStore?.close();
+          return db.close();
+        })
+        .then(() => {
+          process.exit(0);
+        });
     });
   };
 
