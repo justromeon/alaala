@@ -29,6 +29,13 @@
       "when": 1798780749389,
       "tag": "0003_memories",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798894525451,
+      "tag": "0004_occasions",
+      "breakpoints": true
     }
   ]
 }

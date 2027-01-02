@@ -5,6 +5,7 @@ import { createFriendshipService, type UnfriendCleanupHook } from "../applicatio
 import { createGalleryService } from "../application/gallery";
 import { createMemberAuthService } from "../application/member-auth";
 import { createMemoryService, createMemoryUnfriendCleanupHook } from "../application/memory";
+import { createOccasionService, createOccasionUnfriendCleanupHook } from "../application/occasion";
 import type { Clock, EmailSender, ImageStore } from "../application/ports";
 import { normalizeAppBaseUrl } from "../config/env";
 import type { DatabaseClient } from "../infrastructure/db/client";
@@ -13,6 +14,7 @@ import { registerFriendshipRoutes } from "./friendship-routes";
 import { registerGalleryRoutes } from "./gallery-routes";
 import { registerMemberAuthRoutes } from "./member-auth-routes";
 import { registerMemoryRoutes } from "./memory-routes";
+import { registerOccasionRoutes } from "./occasion-routes";
 
 const DEFAULT_APP_BASE_URL = "http://localhost:3000";
 
@@ -165,10 +167,18 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     imageStore: adapters.imageStore,
   });
 
+  const occasionUnfriendCleanup = createOccasionUnfriendCleanupHook({
+    clock: adapters.clock,
+  });
+
   const friendshipService = createFriendshipService({
     db: adapters.db,
     clock: adapters.clock,
-    onUnfriendCleanup: [memoryUnfriendCleanup, ...(adapters.onUnfriendCleanup ?? [])],
+    onUnfriendCleanup: [
+      memoryUnfriendCleanup,
+      occasionUnfriendCleanup,
+      ...(adapters.onUnfriendCleanup ?? []),
+    ],
     ...(adapters.onUnfriendAfterCommitError !== undefined
       ? { onAfterCommitError: adapters.onUnfriendAfterCommitError }
       : {}),
@@ -189,6 +199,11 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     imageStore: adapters.imageStore,
   });
 
+  const occasionService = createOccasionService({
+    db: adapters.db,
+    clock: adapters.clock,
+  });
+
   const sessionAuth = createSessionAuth(authService);
   const app = createConfiguredOpenApiHono();
 
@@ -203,6 +218,8 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
   registerMemoryRoutes(app, memoryService, sessionAuth);
 
   registerGalleryRoutes(app, galleryService, sessionAuth);
+
+  registerOccasionRoutes(app, occasionService, sessionAuth);
 
   app.doc31("/api/openapi.json", {
     openapi: "3.1.0",

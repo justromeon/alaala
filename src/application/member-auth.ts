@@ -26,9 +26,10 @@ import {
   type PlainPassword,
   type PlainPasswordError,
 } from "../domain/member";
+import { createDefaultBirthdayOccasion, generateOccasionId } from "../domain/occasion";
 import type { DatabaseClient } from "../infrastructure/db/client";
 import { extractPgUniqueConstraint } from "../infrastructure/db/pg-errors";
-import { emailVerificationTokens, members, sessions } from "../infrastructure/db/schema";
+import { emailVerificationTokens, members, occasions, sessions } from "../infrastructure/db/schema";
 import {
   equalizePasswordTiming,
   hashPassword,
@@ -405,6 +406,43 @@ type PersistNewMemberParams = {
   readonly now: UtcTimestamp;
 };
 
+function buildDefaultBirthdayRow(
+  memberId: Member["id"],
+  validated: ValidatedSignupInput,
+  now: UtcTimestamp,
+  nowDate: Date,
+) {
+  const birthday = createDefaultBirthdayOccasion({
+    id: generateOccasionId(),
+    hostId: memberId,
+    displayName: validated.displayName,
+    birthdate: validated.birthdate,
+    now,
+  });
+
+  return {
+    id: birthday.id,
+    hostId: birthday.hostId,
+    title: birthday.title,
+    message: null,
+    recurrenceKind: birthday.recurrence.kind,
+    occasionDate: birthday.recurrence.date,
+    localTime: null,
+    leadDays: birthday.leadDays,
+    isDefaultBirthday: true,
+    audienceKind: birthday.audience.kind,
+    facebookUrl: null,
+    websiteUrl: null,
+    googleMapsUrl: null,
+    externalSignupUrl: null,
+    status: birthday.lifecycle.status,
+    pausedAt: null,
+    cancelledAt: null,
+    createdAt: nowDate,
+    updatedAt: nowDate,
+  };
+}
+
 async function persistNewMemberAccount(
   db: DatabaseClient,
   params: PersistNewMemberParams,
@@ -419,6 +457,12 @@ async function persistNewMemberAccount(
   const sessionExpiresDate = new Date(toEpochMs(addDurationOrThrow(params.now, SESSION_TTL_MS)));
   const verificationExpiresDate = new Date(
     toEpochMs(addDurationOrThrow(params.now, VERIFICATION_TOKEN_TTL_MS)),
+  );
+  const defaultBirthdayRow = buildDefaultBirthdayRow(
+    params.memberId,
+    params.validated,
+    params.now,
+    nowDate,
   );
 
   try {
@@ -435,6 +479,8 @@ async function persistNewMemberAccount(
         createdAt: nowDate,
         updatedAt: nowDate,
       });
+
+      await tx.insert(occasions).values(defaultBirthdayRow);
 
       await tx.insert(sessions).values({
         id: randomUUID(),
@@ -786,18 +832,35 @@ async function updateMemberProfile(
   }
 
   const { displayName, birthdate, timezone } = validated.value;
-  const updatedRows = await deps.db.db
-    .update(members)
-    .set({
-      ...(displayName !== undefined ? { displayName } : {}),
-      ...(birthdate !== undefined ? { birthdate } : {}),
-      ...(timezone !== undefined ? { timezone } : {}),
-      updatedAt: new Date(toEpochMs(now)),
-    })
-    .where(eq(members.id, member.id))
-    .returning();
+  const nowDate = new Date(toEpochMs(now));
 
-  const updatedRow = updatedRows[0];
+  const updatedRow = await deps.db.db.transaction(async (tx) => {
+    const updatedRows = await tx
+      .update(members)
+      .set({
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(birthdate !== undefined ? { birthdate } : {}),
+        ...(timezone !== undefined ? { timezone } : {}),
+        updatedAt: nowDate,
+      })
+      .where(eq(members.id, member.id))
+      .returning();
+
+    const row = updatedRows[0];
+    if (row === undefined) {
+      return undefined;
+    }
+
+    if (birthdate !== undefined) {
+      await tx
+        .update(occasions)
+        .set({ occasionDate: birthdate, updatedAt: nowDate })
+        .where(and(eq(occasions.hostId, member.id), eq(occasions.isDefaultBirthday, true)));
+    }
+
+    return row;
+  });
+
   if (updatedRow === undefined) {
     return err({ kind: "MEMBER_NOT_FOUND" });
   }

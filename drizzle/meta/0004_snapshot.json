@@ -1,0 +1,956 @@
+{
+  "id": "e99cb8e7-4dcc-4aa8-89d4-8ab7a0d532d4",
+  "prevId": "a2541889-c125-49e8-a3dd-7cde7d0fc5b9",
+  "version": "7",
+  "dialect": "postgresql",
+  "tables": {
+    "public.email_verification_tokens": {
+      "name": "email_verification_tokens",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "member_id": {
+          "name": "member_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "token_hash": {
+          "name": "token_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "used_at": {
+          "name": "used_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "email_verification_tokens_member_id_idx": {
+          "name": "email_verification_tokens_member_id_idx",
+          "columns": [
+            {
+              "expression": "member_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "email_verification_tokens_member_id_members_id_fk": {
+          "name": "email_verification_tokens_member_id_members_id_fk",
+          "tableFrom": "email_verification_tokens",
+          "tableTo": "members",
+          "columnsFrom": ["member_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "email_verification_tokens_token_hash_unique": {
+          "name": "email_verification_tokens_token_hash_unique",
+          "nullsNotDistinct": false,
+          "columns": ["token_hash"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.friendships": {
+      "name": "friendships",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "member_low_id": {
+          "name": "member_low_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "member_high_id": {
+          "name": "member_high_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "requester_id": {
+          "name": "requester_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "accepted_at": {
+          "name": "accepted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "declined_at": {
+          "name": "declined_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cancelled_at": {
+          "name": "cancelled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "friendships_member_high_id_idx": {
+          "name": "friendships_member_high_id_idx",
+          "columns": [
+            {
+              "expression": "member_high_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "friendships_status_idx": {
+          "name": "friendships_status_idx",
+          "columns": [
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "friendships_member_low_id_members_id_fk": {
+          "name": "friendships_member_low_id_members_id_fk",
+          "tableFrom": "friendships",
+          "tableTo": "members",
+          "columnsFrom": ["member_low_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "friendships_member_high_id_members_id_fk": {
+          "name": "friendships_member_high_id_members_id_fk",
+          "tableFrom": "friendships",
+          "tableTo": "members",
+          "columnsFrom": ["member_high_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "friendships_requester_id_members_id_fk": {
+          "name": "friendships_requester_id_members_id_fk",
+          "tableFrom": "friendships",
+          "tableTo": "members",
+          "columnsFrom": ["requester_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "friendships_member_pair_unique": {
+          "name": "friendships_member_pair_unique",
+          "nullsNotDistinct": false,
+          "columns": ["member_low_id", "member_high_id"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "friendships_canonical_pair_check": {
+          "name": "friendships_canonical_pair_check",
+          "value": "\"friendships\".\"member_low_id\" < \"friendships\".\"member_high_id\""
+        },
+        "friendships_requester_in_pair_check": {
+          "name": "friendships_requester_in_pair_check",
+          "value": "\"friendships\".\"requester_id\" = \"friendships\".\"member_low_id\" OR \"friendships\".\"requester_id\" = \"friendships\".\"member_high_id\""
+        },
+        "friendships_status_check": {
+          "name": "friendships_status_check",
+          "value": "\"friendships\".\"status\" IN ('pending', 'accepted', 'declined', 'cancelled')"
+        },
+        "friendships_status_timestamps_check": {
+          "name": "friendships_status_timestamps_check",
+          "value": "(\"friendships\".\"status\" = 'pending' AND \"friendships\".\"accepted_at\" IS NULL AND \"friendships\".\"declined_at\" IS NULL AND \"friendships\".\"cancelled_at\" IS NULL) OR (\"friendships\".\"status\" = 'accepted' AND \"friendships\".\"accepted_at\" IS NOT NULL AND \"friendships\".\"declined_at\" IS NULL AND \"friendships\".\"cancelled_at\" IS NULL) OR (\"friendships\".\"status\" = 'declined' AND \"friendships\".\"accepted_at\" IS NULL AND \"friendships\".\"declined_at\" IS NOT NULL AND \"friendships\".\"cancelled_at\" IS NULL) OR (\"friendships\".\"status\" = 'cancelled' AND \"friendships\".\"accepted_at\" IS NULL AND \"friendships\".\"declined_at\" IS NULL AND \"friendships\".\"cancelled_at\" IS NOT NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.members": {
+      "name": "members",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "email": {
+          "name": "email",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "email_verified_at": {
+          "name": "email_verified_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "password_hash": {
+          "name": "password_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "handle": {
+          "name": "handle",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "display_name": {
+          "name": "display_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "birthdate": {
+          "name": "birthdate",
+          "type": "date",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "timezone": {
+          "name": "timezone",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "members_email_unique": {
+          "name": "members_email_unique",
+          "nullsNotDistinct": false,
+          "columns": ["email"]
+        },
+        "members_handle_unique": {
+          "name": "members_handle_unique",
+          "nullsNotDistinct": false,
+          "columns": ["handle"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.memories": {
+      "name": "memories",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "author_id": {
+          "name": "author_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recipient_id": {
+          "name": "recipient_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "image_key": {
+          "name": "image_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "caption": {
+          "name": "caption",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "hidden_at": {
+          "name": "hidden_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "memories_recipient_id_idx": {
+          "name": "memories_recipient_id_idx",
+          "columns": [
+            {
+              "expression": "recipient_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "memories_author_id_members_id_fk": {
+          "name": "memories_author_id_members_id_fk",
+          "tableFrom": "memories",
+          "tableTo": "members",
+          "columnsFrom": ["author_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "memories_recipient_id_members_id_fk": {
+          "name": "memories_recipient_id_members_id_fk",
+          "tableFrom": "memories",
+          "tableTo": "members",
+          "columnsFrom": ["recipient_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "memories_author_recipient_unique": {
+          "name": "memories_author_recipient_unique",
+          "nullsNotDistinct": false,
+          "columns": ["author_id", "recipient_id"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "memories_distinct_members_check": {
+          "name": "memories_distinct_members_check",
+          "value": "\"memories\".\"author_id\" <> \"memories\".\"recipient_id\""
+        },
+        "memories_image_key_non_empty_check": {
+          "name": "memories_image_key_non_empty_check",
+          "value": "char_length(\"memories\".\"image_key\") > 0"
+        },
+        "memories_caption_length_check": {
+          "name": "memories_caption_length_check",
+          "value": "\"memories\".\"caption\" IS NULL OR (char_length(\"memories\".\"caption\") >= 1 AND char_length(\"memories\".\"caption\") <= 200)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.occasion_invitees": {
+      "name": "occasion_invitees",
+      "schema": "",
+      "columns": {
+        "occasion_id": {
+          "name": "occasion_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "member_id": {
+          "name": "member_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "occasion_invitees_member_id_idx": {
+          "name": "occasion_invitees_member_id_idx",
+          "columns": [
+            {
+              "expression": "member_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "occasion_invitees_occasion_id_occasions_id_fk": {
+          "name": "occasion_invitees_occasion_id_occasions_id_fk",
+          "tableFrom": "occasion_invitees",
+          "tableTo": "occasions",
+          "columnsFrom": ["occasion_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "occasion_invitees_member_id_members_id_fk": {
+          "name": "occasion_invitees_member_id_members_id_fk",
+          "tableFrom": "occasion_invitees",
+          "tableTo": "members",
+          "columnsFrom": ["member_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "occasion_invitees_pk": {
+          "name": "occasion_invitees_pk",
+          "columns": ["occasion_id", "member_id"]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.occasion_reminder_dispatches": {
+      "name": "occasion_reminder_dispatches",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "occasion_id": {
+          "name": "occasion_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "occurrence_year": {
+          "name": "occurrence_year",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recipient_member_id": {
+          "name": "recipient_member_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "scheduled_for": {
+          "name": "scheduled_for",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sent_at": {
+          "name": "sent_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "failed_at": {
+          "name": "failed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "failure_reason": {
+          "name": "failure_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "occasion_reminder_dispatches_occasion_status_idx": {
+          "name": "occasion_reminder_dispatches_occasion_status_idx",
+          "columns": [
+            {
+              "expression": "occasion_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "occasion_reminder_dispatches_occasion_id_occasions_id_fk": {
+          "name": "occasion_reminder_dispatches_occasion_id_occasions_id_fk",
+          "tableFrom": "occasion_reminder_dispatches",
+          "tableTo": "occasions",
+          "columnsFrom": ["occasion_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "occasion_reminder_dispatches_recipient_member_id_members_id_fk": {
+          "name": "occasion_reminder_dispatches_recipient_member_id_members_id_fk",
+          "tableFrom": "occasion_reminder_dispatches",
+          "tableTo": "members",
+          "columnsFrom": ["recipient_member_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "occasion_reminder_dispatches_unique_recipient_occurrence": {
+          "name": "occasion_reminder_dispatches_unique_recipient_occurrence",
+          "nullsNotDistinct": false,
+          "columns": ["occasion_id", "occurrence_year", "recipient_member_id"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "occasion_reminder_dispatches_status_check": {
+          "name": "occasion_reminder_dispatches_status_check",
+          "value": "\"occasion_reminder_dispatches\".\"status\" IN ('pending', 'sent', 'failed')"
+        },
+        "occasion_reminder_dispatches_year_check": {
+          "name": "occasion_reminder_dispatches_year_check",
+          "value": "\"occasion_reminder_dispatches\".\"occurrence_year\" >= 1 AND \"occasion_reminder_dispatches\".\"occurrence_year\" <= 9999"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.occasions": {
+      "name": "occasions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "host_id": {
+          "name": "host_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "title": {
+          "name": "title",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "message": {
+          "name": "message",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recurrence_kind": {
+          "name": "recurrence_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "occasion_date": {
+          "name": "occasion_date",
+          "type": "date",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "local_time": {
+          "name": "local_time",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lead_days": {
+          "name": "lead_days",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "is_default_birthday": {
+          "name": "is_default_birthday",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "audience_kind": {
+          "name": "audience_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "facebook_url": {
+          "name": "facebook_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "website_url": {
+          "name": "website_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "google_maps_url": {
+          "name": "google_maps_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "external_signup_url": {
+          "name": "external_signup_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "paused_at": {
+          "name": "paused_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cancelled_at": {
+          "name": "cancelled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "occasions_host_id_idx": {
+          "name": "occasions_host_id_idx",
+          "columns": [
+            {
+              "expression": "host_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "occasions_one_default_birthday_per_host_idx": {
+          "name": "occasions_one_default_birthday_per_host_idx",
+          "columns": [
+            {
+              "expression": "host_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"occasions\".\"is_default_birthday\" = true",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "occasions_host_id_members_id_fk": {
+          "name": "occasions_host_id_members_id_fk",
+          "tableFrom": "occasions",
+          "tableTo": "members",
+          "columnsFrom": ["host_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "occasions_title_length_check": {
+          "name": "occasions_title_length_check",
+          "value": "char_length(\"occasions\".\"title\") >= 1 AND char_length(\"occasions\".\"title\") <= 100"
+        },
+        "occasions_message_length_check": {
+          "name": "occasions_message_length_check",
+          "value": "\"occasions\".\"message\" IS NULL OR (char_length(\"occasions\".\"message\") >= 1 AND char_length(\"occasions\".\"message\") <= 1000)"
+        },
+        "occasions_recurrence_kind_check": {
+          "name": "occasions_recurrence_kind_check",
+          "value": "\"occasions\".\"recurrence_kind\" IN ('one_off', 'annual')"
+        },
+        "occasions_default_birthday_annual_check": {
+          "name": "occasions_default_birthday_annual_check",
+          "value": "NOT \"occasions\".\"is_default_birthday\" OR \"occasions\".\"recurrence_kind\" = 'annual'"
+        },
+        "occasions_default_birthday_not_cancelled_check": {
+          "name": "occasions_default_birthday_not_cancelled_check",
+          "value": "NOT \"occasions\".\"is_default_birthday\" OR \"occasions\".\"status\" <> 'cancelled'"
+        },
+        "occasions_audience_kind_check": {
+          "name": "occasions_audience_kind_check",
+          "value": "\"occasions\".\"audience_kind\" IN ('all_friends', 'selected_friends')"
+        },
+        "occasions_lead_days_range_check": {
+          "name": "occasions_lead_days_range_check",
+          "value": "\"occasions\".\"lead_days\" >= 0 AND \"occasions\".\"lead_days\" <= 90"
+        },
+        "occasions_local_time_format_check": {
+          "name": "occasions_local_time_format_check",
+          "value": "\"occasions\".\"local_time\" IS NULL OR \"occasions\".\"local_time\" ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'"
+        },
+        "occasions_status_check": {
+          "name": "occasions_status_check",
+          "value": "\"occasions\".\"status\" IN ('active', 'paused', 'cancelled')"
+        },
+        "occasions_paused_requires_annual_check": {
+          "name": "occasions_paused_requires_annual_check",
+          "value": "\"occasions\".\"status\" <> 'paused' OR \"occasions\".\"recurrence_kind\" = 'annual'"
+        },
+        "occasions_status_timestamps_check": {
+          "name": "occasions_status_timestamps_check",
+          "value": "(\"occasions\".\"status\" = 'active' AND \"occasions\".\"paused_at\" IS NULL AND \"occasions\".\"cancelled_at\" IS NULL) OR (\"occasions\".\"status\" = 'paused' AND \"occasions\".\"paused_at\" IS NOT NULL AND \"occasions\".\"cancelled_at\" IS NULL) OR (\"occasions\".\"status\" = 'cancelled' AND \"occasions\".\"paused_at\" IS NULL AND \"occasions\".\"cancelled_at\" IS NOT NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.sessions": {
+      "name": "sessions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "member_id": {
+          "name": "member_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "token_hash": {
+          "name": "token_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "sessions_member_id_idx": {
+          "name": "sessions_member_id_idx",
+          "columns": [
+            {
+              "expression": "member_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "sessions_member_id_members_id_fk": {
+          "name": "sessions_member_id_members_id_fk",
+          "tableFrom": "sessions",
+          "tableTo": "members",
+          "columnsFrom": ["member_id"],
+          "columnsTo": ["id"],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "sessions_token_hash_unique": {
+          "name": "sessions_token_hash_unique",
+          "nullsNotDistinct": false,
+          "columns": ["token_hash"]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    }
+  },
+  "enums": {},
+  "schemas": {},
+  "sequences": {},
+  "roles": {},
+  "policies": {},
+  "views": {},
+  "_meta": {
+    "columns": {},
+    "schemas": {},
+    "tables": {}
+  }
+}
