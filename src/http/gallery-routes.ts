@@ -1,4 +1,5 @@
 import { createRoute, z, type OpenAPIHono } from "@hono/zod-openapi";
+import type { MemberSummary } from "../application/friendship";
 import type {
   GalleryMemoryVisibilityView,
   GalleryService,
@@ -17,15 +18,17 @@ import {
   validationErrorBody,
 } from "./responses";
 
+const galleryMemoryBaseFields = {
+  id: z.string(),
+  author: memberSummarySchema,
+  caption: z.string().nullable(),
+  imageUrl: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+};
+
 const visibleGalleryMemorySchema = z
-  .object({
-    id: z.string(),
-    author: memberSummarySchema,
-    caption: z.string().nullable(),
-    imageUrl: z.string(),
-    createdAt: z.string(),
-    updatedAt: z.string(),
-  })
+  .object(galleryMemoryBaseFields)
   .openapi("VisibleGalleryMemory");
 
 const galleryResponseSchema = z
@@ -37,13 +40,8 @@ const galleryResponseSchema = z
 
 const hiddenGalleryMemorySchema = z
   .object({
-    id: z.string(),
-    author: memberSummarySchema,
-    caption: z.string().nullable(),
-    imageUrl: z.string(),
+    ...galleryMemoryBaseFields,
     hiddenAt: z.string(),
-    createdAt: z.string(),
-    updatedAt: z.string(),
   })
   .openapi("HiddenGalleryMemory");
 
@@ -67,13 +65,8 @@ const hiddenMemoryEnvelopeSchema = z
   .object({
     memory: z
       .object({
-        id: z.string(),
-        author: memberSummarySchema,
-        caption: z.string().nullable(),
-        imageUrl: z.string(),
+        ...galleryMemoryBaseFields,
         visibility: hiddenVisibilitySchema,
-        createdAt: z.string(),
-        updatedAt: z.string(),
       })
       .openapi("HiddenGalleryMemoryResult"),
   })
@@ -83,13 +76,8 @@ const visibleMemoryEnvelopeSchema = z
   .object({
     memory: z
       .object({
-        id: z.string(),
-        author: memberSummarySchema,
-        caption: z.string().nullable(),
-        imageUrl: z.string(),
+        ...galleryMemoryBaseFields,
         visibility: visibleVisibilitySchema,
-        createdAt: z.string(),
-        updatedAt: z.string(),
       })
       .openapi("VisibleGalleryMemoryResult"),
   })
@@ -102,6 +90,31 @@ const memberIdParamSchema = z.object({
 const memoryIdParamSchema = z.object({
   memoryId: z.string(),
 });
+
+function visibilityTransitionErrorResponses(forbiddenDescription: string) {
+  return {
+    400: {
+      description: "Invalid memoryId format",
+      content: jsonValidationErrorContent,
+    },
+    401: {
+      description: "Authentication required",
+      content: jsonApiErrorContent,
+    },
+    403: {
+      description: forbiddenDescription,
+      content: jsonApiErrorContent,
+    },
+    404: {
+      description: "Memory not found",
+      content: jsonApiErrorContent,
+    },
+    503: {
+      description: "Object storage is temporarily unavailable",
+      content: jsonApiErrorContent,
+    },
+  };
+}
 
 const getOwnGalleryRoute = createRoute({
   method: "get",
@@ -242,26 +255,9 @@ const hideMemoryRoute = createRoute({
         },
       },
     },
-    400: {
-      description: "Invalid memoryId format",
-      content: jsonValidationErrorContent,
-    },
-    401: {
-      description: "Authentication required",
-      content: jsonApiErrorContent,
-    },
-    403: {
-      description: "Only the Gallery owner (recipient) can hide this Memory",
-      content: jsonApiErrorContent,
-    },
-    404: {
-      description: "Memory not found",
-      content: jsonApiErrorContent,
-    },
-    503: {
-      description: "Object storage is temporarily unavailable",
-      content: jsonApiErrorContent,
-    },
+    ...visibilityTransitionErrorResponses(
+      "Only the Gallery owner (recipient) can hide this Memory",
+    ),
   },
 });
 
@@ -282,39 +278,29 @@ const unhideMemoryRoute = createRoute({
         },
       },
     },
-    400: {
-      description: "Invalid memoryId format",
-      content: jsonValidationErrorContent,
-    },
-    401: {
-      description: "Authentication required",
-      content: jsonApiErrorContent,
-    },
-    403: {
-      description: "Only the Gallery owner (recipient) can unhide this Memory",
-      content: jsonApiErrorContent,
-    },
-    404: {
-      description: "Memory not found",
-      content: jsonApiErrorContent,
-    },
-    503: {
-      description: "Object storage is temporarily unavailable",
-      content: jsonApiErrorContent,
-    },
+    ...visibilityTransitionErrorResponses(
+      "Only the Gallery owner (recipient) can unhide this Memory",
+    ),
   },
 });
 
-function serializeVisibleGalleryMemory(
-  view: VisibleGalleryMemoryView,
+function serializeMemberSummary(member: MemberSummary): z.infer<typeof memberSummarySchema> {
+  return {
+    id: member.id,
+    handle: member.handle,
+    displayName: member.displayName,
+  };
+}
+
+function serializeGalleryMemoryBase(
+  view: Pick<
+    VisibleGalleryMemoryView,
+    "id" | "author" | "caption" | "imageUrl" | "createdAt" | "updatedAt"
+  >,
 ): z.infer<typeof visibleGalleryMemorySchema> {
   return {
     id: view.id,
-    author: {
-      id: view.author.id,
-      handle: view.author.handle,
-      displayName: view.author.displayName,
-    },
+    author: serializeMemberSummary(view.author),
     caption: view.caption ?? null,
     imageUrl: view.imageUrl,
     createdAt: view.createdAt,
@@ -326,28 +312,15 @@ function serializeHiddenGalleryMemory(
   view: HiddenGalleryMemoryView,
 ): z.infer<typeof hiddenGalleryMemorySchema> {
   return {
-    id: view.id,
-    author: {
-      id: view.author.id,
-      handle: view.author.handle,
-      displayName: view.author.displayName,
-    },
-    caption: view.caption ?? null,
-    imageUrl: view.imageUrl,
+    ...serializeGalleryMemoryBase(view),
     hiddenAt: view.hiddenAt,
-    createdAt: view.createdAt,
-    updatedAt: view.updatedAt,
   };
 }
 
 function serializeGalleryView(view: GalleryView): z.infer<typeof galleryResponseSchema> {
   return {
-    owner: {
-      id: view.owner.id,
-      handle: view.owner.handle,
-      displayName: view.owner.displayName,
-    },
-    memories: view.memories.map(serializeVisibleGalleryMemory),
+    owner: serializeMemberSummary(view.owner),
+    memories: view.memories.map(serializeGalleryMemoryBase),
   };
 }
 
@@ -355,11 +328,7 @@ function serializeHiddenGalleryView(
   view: HiddenGalleryView,
 ): z.infer<typeof hiddenGalleryResponseSchema> {
   return {
-    owner: {
-      id: view.owner.id,
-      handle: view.owner.handle,
-      displayName: view.owner.displayName,
-    },
+    owner: serializeMemberSummary(view.owner),
     memories: view.memories.map(serializeHiddenGalleryMemory),
   };
 }
@@ -369,20 +338,11 @@ function serializeHiddenMemoryEnvelope(
 ): z.infer<typeof hiddenMemoryEnvelopeSchema> {
   return {
     memory: {
-      id: view.id,
-      author: {
-        id: view.author.id,
-        handle: view.author.handle,
-        displayName: view.author.displayName,
-      },
-      caption: view.caption ?? null,
-      imageUrl: view.imageUrl,
+      ...serializeGalleryMemoryBase(view),
       visibility: {
         status: "hidden",
         hiddenAt: view.visibility.hiddenAt,
       },
-      createdAt: view.createdAt,
-      updatedAt: view.updatedAt,
     },
   };
 }
@@ -392,19 +352,10 @@ function serializeVisibleMemoryEnvelope(
 ): z.infer<typeof visibleMemoryEnvelopeSchema> {
   return {
     memory: {
-      id: view.id,
-      author: {
-        id: view.author.id,
-        handle: view.author.handle,
-        displayName: view.author.displayName,
-      },
-      caption: view.caption ?? null,
-      imageUrl: view.imageUrl,
+      ...serializeGalleryMemoryBase(view),
       visibility: {
         status: "visible",
       },
-      createdAt: view.createdAt,
-      updatedAt: view.updatedAt,
     },
   };
 }
@@ -420,10 +371,10 @@ function registerGetOwnGalleryRoute(
       return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
 
-    const result = await galleryService.getGallery(actor.id, actor.id);
+    const result = await galleryService.getOwnGallery(actor.id);
     if (!result.ok) {
       return c.json(
-        apiErrorBody("STORAGE_UNAVAILABLE", "Image storage is temporarily unavailable."),
+        apiErrorBody(result.error.kind, "Image storage is temporarily unavailable."),
         503,
       );
     }
@@ -443,10 +394,10 @@ function registerGetOwnHiddenMemoriesRoute(
       return c.json(apiErrorBody("UNAUTHENTICATED", "Authentication is required."), 401);
     }
 
-    const result = await galleryService.getHiddenMemories(actor.id, actor.id);
+    const result = await galleryService.getOwnHiddenMemories(actor.id);
     if (!result.ok) {
       return c.json(
-        apiErrorBody("STORAGE_UNAVAILABLE", "Image storage is temporarily unavailable."),
+        apiErrorBody(result.error.kind, "Image storage is temporarily unavailable."),
         503,
       );
     }

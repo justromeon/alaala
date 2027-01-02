@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, isNotNull, isNull } from "drizzle-orm";
-import { createMemberPair } from "../domain/friendship";
+import { createMemberPair, type Friendship } from "../domain/friendship";
 import { createMemberId, type MemberId, type MemberIdError } from "../domain/member";
 import {
   authorizeGalleryAccess,
@@ -14,6 +14,7 @@ import {
   type MemoryId,
   type MemoryIdError,
   type MemoryVisibility,
+  type MemoryVisibilityTransition,
   type VisibleMemory,
   type VisibleMemoryState,
 } from "../domain/memory";
@@ -69,27 +70,32 @@ export type GalleryMemoryVisibilityView<V extends MemoryVisibility = MemoryVisib
   readonly updatedAt: UtcTimestamp;
 };
 
+export type GalleryStorageError = {
+  readonly kind: "STORAGE_UNAVAILABLE";
+  readonly message: string;
+};
+
 export type GetGalleryError =
   | { readonly kind: "INVALID_MEMBER_ID"; readonly code: MemberIdError }
   | { readonly kind: "NOT_ACCEPTED_FRIEND" }
-  | { readonly kind: "STORAGE_UNAVAILABLE"; readonly message: string };
+  | GalleryStorageError;
 
 export type GetHiddenMemoriesError =
   | { readonly kind: "INVALID_MEMBER_ID"; readonly code: MemberIdError }
   | { readonly kind: "GALLERY_OWNER_REQUIRED" }
-  | { readonly kind: "STORAGE_UNAVAILABLE"; readonly message: string };
+  | GalleryStorageError;
 
 export type HideMemoryServiceError =
   | { readonly kind: "INVALID_MEMORY_ID"; readonly code: MemoryIdError }
   | { readonly kind: "MEMORY_NOT_FOUND" }
   | { readonly kind: "ONLY_RECIPIENT_CAN_HIDE" }
-  | { readonly kind: "STORAGE_UNAVAILABLE"; readonly message: string };
+  | GalleryStorageError;
 
 export type UnhideMemoryServiceError =
   | { readonly kind: "INVALID_MEMORY_ID"; readonly code: MemoryIdError }
   | { readonly kind: "MEMORY_NOT_FOUND" }
   | { readonly kind: "ONLY_RECIPIENT_CAN_UNHIDE" }
-  | { readonly kind: "STORAGE_UNAVAILABLE"; readonly message: string };
+  | GalleryStorageError;
 
 export type GalleryServiceDeps = {
   readonly db: DatabaseClient;
@@ -98,10 +104,14 @@ export type GalleryServiceDeps = {
 };
 
 export type GalleryService = {
+  readonly getOwnGallery: (ownerId: MemberId) => Promise<Result<GalleryView, GalleryStorageError>>;
   readonly getGallery: (
     viewerId: MemberId,
     rawOwnerId: string,
   ) => Promise<Result<GalleryView, GetGalleryError>>;
+  readonly getOwnHiddenMemories: (
+    ownerId: MemberId,
+  ) => Promise<Result<HiddenGalleryView, GalleryStorageError>>;
   readonly getHiddenMemories: (
     viewerId: MemberId,
     rawOwnerId: string,
@@ -116,72 +126,24 @@ export type GalleryService = {
   ) => Promise<Result<GalleryMemoryVisibilityView<VisibleMemoryState>, UnhideMemoryServiceError>>;
 };
 
-async function fetchMemberSummary(db: DatabaseClient, memberId: MemberId): Promise<MemberSummary> {
-  const rows = await db.db
-    .select({
-      id: members.id,
-      handle: members.handle,
-      displayName: members.displayName,
-    })
-    .from(members)
-    .where(eq(members.id, memberId))
-    .limit(1);
+type HydratedGalleryEntry = {
+  readonly memory: Memory;
+  readonly author: MemberSummary;
+};
 
-  const row = rows[0];
-  if (row === undefined) {
-    throw new Error(`Expected member summary to exist: ${memberId}`);
-  }
-  return hydrateMemberSummary(row);
-}
-
-async function authorizeViewerForGallery(
-  db: DatabaseClient,
-  viewerId: MemberId,
-  ownerId: MemberId,
-): Promise<Result<void, { readonly kind: "NOT_ACCEPTED_FRIEND" }>> {
-  const pairResult = createMemberPair(viewerId, ownerId);
-  if (!pairResult.ok) {
-    const selfAuth = authorizeGalleryAccess(undefined, viewerId, ownerId);
-    return selfAuth.ok ? ok(undefined) : err({ kind: "NOT_ACCEPTED_FRIEND" });
-  }
-
-  const pair = pairResult.value;
-  const rows = await db.db
-    .select()
-    .from(friendships)
-    .where(
-      and(
-        eq(friendships.memberLowId, pair.memberLowId),
-        eq(friendships.memberHighId, pair.memberHighId),
-      ),
-    )
-    .limit(1);
-
-  const friendship = rows[0] === undefined ? undefined : hydrateFriendship(rows[0]);
-  const auth = authorizeGalleryAccess(friendship, viewerId, ownerId);
-  if (!auth.ok) {
-    return err({ kind: "NOT_ACCEPTED_FRIEND" });
-  }
-
-  return ok(undefined);
-}
-
-async function canActorObserveMemoryInTx(
+async function findFriendshipInTx(
   tx: DatabaseTransaction,
-  actorId: MemberId,
-  memory: Memory,
-): Promise<boolean> {
-  if (actorId === memory.authorId) {
-    return true;
-  }
-
-  const pairResult = createMemberPair(actorId, memory.recipientId);
+  firstId: MemberId,
+  secondId: MemberId,
+  lockForShare: boolean,
+): Promise<Friendship | undefined> {
+  const pairResult = createMemberPair(firstId, secondId);
   if (!pairResult.ok) {
-    return true;
+    return undefined;
   }
 
   const pair = pairResult.value;
-  const rows = await tx
+  const baseQuery = tx
     .select()
     .from(friendships)
     .where(
@@ -189,31 +151,21 @@ async function canActorObserveMemoryInTx(
         eq(friendships.memberLowId, pair.memberLowId),
         eq(friendships.memberHighId, pair.memberHighId),
       ),
-    )
-    .limit(1);
+    );
+  const rows = lockForShare ? await baseQuery.for("share").limit(1) : await baseQuery.limit(1);
 
-  const friendship = rows[0] === undefined ? undefined : hydrateFriendship(rows[0]);
-  return authorizeGalleryAccess(friendship, actorId, memory.recipientId).ok;
+  return rows[0] === undefined ? undefined : hydrateFriendship(rows[0]);
 }
 
-async function getGallery(
-  deps: GalleryServiceDeps,
-  viewerId: MemberId,
-  rawOwnerId: string,
-): Promise<Result<GalleryView, GetGalleryError>> {
-  const ownerIdResult = createMemberId(rawOwnerId);
-  if (!ownerIdResult.ok) {
-    return err({ kind: "INVALID_MEMBER_ID", code: ownerIdResult.error });
-  }
-  const ownerId = ownerIdResult.value;
-
-  const authorized = await authorizeViewerForGallery(deps.db, viewerId, ownerId);
-  if (!authorized.ok) {
-    return authorized;
-  }
-
-  const owner = await fetchMemberSummary(deps.db, ownerId);
-  const rows = await deps.db.db
+async function fetchVisibleGallerySnapshotInTx(
+  tx: DatabaseTransaction,
+  ownerId: MemberId,
+): Promise<{
+  readonly owner: MemberSummary;
+  readonly entries: readonly HydratedGalleryEntry[];
+}> {
+  const owner = await fetchMemberSummaryInTx(tx, ownerId);
+  const rows = await tx
     .select({
       memory: memories,
       author: {
@@ -227,31 +179,155 @@ async function getGallery(
     .where(and(eq(memories.recipientId, ownerId), isNull(memories.hiddenAt)))
     .orderBy(desc(memories.updatedAt), asc(memories.id));
 
+  return {
+    owner,
+    entries: rows.map((row) => ({
+      memory: hydrateMemory(row.memory),
+      author: hydrateMemberSummary(row.author),
+    })),
+  };
+}
+
+async function fetchHiddenGallerySnapshotInTx(
+  tx: DatabaseTransaction,
+  ownerId: MemberId,
+): Promise<{
+  readonly owner: MemberSummary;
+  readonly entries: readonly HydratedGalleryEntry[];
+}> {
+  const owner = await fetchMemberSummaryInTx(tx, ownerId);
+  const rows = await tx
+    .select({
+      memory: memories,
+      author: {
+        id: members.id,
+        handle: members.handle,
+        displayName: members.displayName,
+      },
+    })
+    .from(memories)
+    .innerJoin(members, eq(memories.authorId, members.id))
+    .where(and(eq(memories.recipientId, ownerId), isNotNull(memories.hiddenAt)))
+    .orderBy(desc(memories.hiddenAt), asc(memories.id));
+
+  return {
+    owner,
+    entries: rows.map((row) => ({
+      memory: hydrateMemory(row.memory),
+      author: hydrateMemberSummary(row.author),
+    })),
+  };
+}
+
+async function presignVisibleGallery(
+  deps: GalleryServiceDeps,
+  owner: MemberSummary,
+  entries: readonly HydratedGalleryEntry[],
+): Promise<Result<GalleryView, GalleryStorageError>> {
   const now = deps.clock.now();
   const views: VisibleGalleryMemoryView[] = [];
 
-  for (const row of rows) {
-    const memory = hydrateMemory(row.memory);
-    const author = hydrateMemberSummary(row.author);
-    const presigned = await deps.imageStore.presignGetUrl(memory.imageKey, now);
+  for (const entry of entries) {
+    const presigned = await deps.imageStore.presignGetUrl(entry.memory.imageKey, now);
     if (!presigned.ok) {
       return err(mapPresignError(presigned.error));
     }
 
     views.push({
-      id: memory.id,
-      author,
-      caption: memory.caption,
+      id: entry.memory.id,
+      author: entry.author,
+      caption: entry.memory.caption,
       imageUrl: presigned.value,
-      createdAt: memory.createdAt,
-      updatedAt: memory.updatedAt,
+      createdAt: entry.memory.createdAt,
+      updatedAt: entry.memory.updatedAt,
     });
   }
 
-  return ok({
-    owner,
-    memories: views,
+  return ok({ owner, memories: views });
+}
+
+async function presignHiddenGallery(
+  deps: GalleryServiceDeps,
+  owner: MemberSummary,
+  entries: readonly HydratedGalleryEntry[],
+): Promise<Result<HiddenGalleryView, GalleryStorageError>> {
+  const now = deps.clock.now();
+  const views: HiddenGalleryMemoryView[] = [];
+
+  for (const entry of entries) {
+    if (entry.memory.visibility.status !== "hidden") {
+      throw new Error(`Expected hidden visibility for hidden query row: ${entry.memory.id}`);
+    }
+    const presigned = await deps.imageStore.presignGetUrl(entry.memory.imageKey, now);
+    if (!presigned.ok) {
+      return err(mapPresignError(presigned.error));
+    }
+
+    views.push({
+      id: entry.memory.id,
+      author: entry.author,
+      caption: entry.memory.caption,
+      imageUrl: presigned.value,
+      hiddenAt: entry.memory.visibility.hiddenAt,
+      createdAt: entry.memory.createdAt,
+      updatedAt: entry.memory.updatedAt,
+    });
+  }
+
+  return ok({ owner, memories: views });
+}
+
+async function getOwnGallery(
+  deps: GalleryServiceDeps,
+  ownerId: MemberId,
+): Promise<Result<GalleryView, GalleryStorageError>> {
+  const snapshot = await deps.db.db.transaction((tx) =>
+    fetchVisibleGallerySnapshotInTx(tx, ownerId),
+  );
+  return presignVisibleGallery(deps, snapshot.owner, snapshot.entries);
+}
+
+async function getGallery(
+  deps: GalleryServiceDeps,
+  viewerId: MemberId,
+  rawOwnerId: string,
+): Promise<Result<GalleryView, GetGalleryError>> {
+  const ownerIdResult = createMemberId(rawOwnerId);
+  if (!ownerIdResult.ok) {
+    return err({ kind: "INVALID_MEMBER_ID", code: ownerIdResult.error });
+  }
+  const ownerId = ownerIdResult.value;
+
+  if (viewerId === ownerId) {
+    return getOwnGallery(deps, ownerId);
+  }
+
+  // Lock the friendship row in SHARE mode inside one transaction so a concurrent
+  // unfriend (FOR UPDATE) cannot produce a torn, post-unfriend Gallery snapshot.
+  const snapshot = await deps.db.db.transaction(async (tx) => {
+    const friendship = await findFriendshipInTx(tx, viewerId, ownerId, true);
+    const auth = authorizeGalleryAccess(friendship, viewerId, ownerId);
+    if (!auth.ok) {
+      return err({ kind: "NOT_ACCEPTED_FRIEND" as const });
+    }
+    return ok(await fetchVisibleGallerySnapshotInTx(tx, ownerId));
   });
+
+  if (!snapshot.ok) {
+    return snapshot;
+  }
+
+  return presignVisibleGallery(deps, snapshot.value.owner, snapshot.value.entries);
+}
+
+async function getOwnHiddenMemories(
+  deps: GalleryServiceDeps,
+  ownerId: MemberId,
+): Promise<Result<HiddenGalleryView, GalleryStorageError>> {
+  const snapshot = await deps.db.db.transaction((tx) =>
+    fetchHiddenGallerySnapshotInTx(tx, ownerId),
+  );
+  return presignHiddenGallery(deps, snapshot.owner, snapshot.entries);
 }
 
 async function getHiddenMemories(
@@ -270,236 +346,152 @@ async function getHiddenMemories(
     return err({ kind: "GALLERY_OWNER_REQUIRED" });
   }
 
-  const owner = await fetchMemberSummary(deps.db, ownerId);
-  const rows = await deps.db.db
-    .select({
-      memory: memories,
-      author: {
-        id: members.id,
-        handle: members.handle,
-        displayName: members.displayName,
-      },
-    })
-    .from(memories)
-    .innerJoin(members, eq(memories.authorId, members.id))
-    .where(and(eq(memories.recipientId, ownerId), isNotNull(memories.hiddenAt)))
-    .orderBy(desc(memories.hiddenAt), asc(memories.id));
-
-  const now = deps.clock.now();
-  const views: HiddenGalleryMemoryView[] = [];
-
-  for (const row of rows) {
-    const memory = hydrateMemory(row.memory);
-    if (memory.visibility.status !== "hidden") {
-      throw new Error(`Expected hidden visibility for hidden query row: ${memory.id}`);
-    }
-    const author = hydrateMemberSummary(row.author);
-    const presigned = await deps.imageStore.presignGetUrl(memory.imageKey, now);
-    if (!presigned.ok) {
-      return err(mapPresignError(presigned.error));
-    }
-
-    views.push({
-      id: memory.id,
-      author,
-      caption: memory.caption,
-      imageUrl: presigned.value,
-      hiddenAt: memory.visibility.hiddenAt,
-      createdAt: memory.createdAt,
-      updatedAt: memory.updatedAt,
-    });
-  }
-
-  return ok({
-    owner,
-    memories: views,
-  });
+  return getOwnHiddenMemories(deps, ownerId);
 }
 
-type VisibilityUpdateTxOutcome<T extends HiddenMemory | VisibleMemory, E> = Result<
-  {
-    readonly memory: T;
-    readonly author: MemberSummary;
-    readonly now: UtcTimestamp;
-  },
-  E
->;
-
-async function hideMemoryInTx(
+async function canNonRecipientObserveMemoryInTx(
   tx: DatabaseTransaction,
   actorId: MemberId,
-  memoryId: MemoryId,
-  now: UtcTimestamp,
-): Promise<
-  VisibilityUpdateTxOutcome<
-    HiddenMemory,
-    { readonly kind: "MEMORY_NOT_FOUND" } | { readonly kind: "ONLY_RECIPIENT_CAN_HIDE" }
-  >
-> {
-  const rows = await tx
-    .select()
-    .from(memories)
-    .where(eq(memories.id, memoryId))
-    .for("update")
-    .limit(1);
-
-  const row = rows[0];
-  if (row === undefined) {
-    return err({ kind: "MEMORY_NOT_FOUND" });
+  memory: Memory,
+): Promise<boolean> {
+  // The author can always reference their authored Memory regardless of hidden state,
+  // so returning 403 consistently prevents revealing whether the recipient hid it.
+  if (actorId === memory.authorId) {
+    return true;
   }
 
-  const current = hydrateMemory(row);
-  const transition = hideMemory(current, actorId, now);
-  if (!transition.ok) {
-    const observable = await canActorObserveMemoryInTx(tx, actorId, current);
-    return observable
-      ? err({ kind: "ONLY_RECIPIENT_CAN_HIDE" })
-      : err({ kind: "MEMORY_NOT_FOUND" });
+  // Non-author friends can only observe visible Memories on the recipient's Gallery.
+  // Returning false when hidden yields 404 so friends cannot distinguish hidden from deleted.
+  if (memory.visibility.status !== "visible") {
+    return false;
   }
 
-  if (transition.value.changed) {
-    await tx
-      .update(memories)
-      .set({
-        hiddenAt: new Date(toEpochMs(transition.value.memory.visibility.hiddenAt)),
-      })
-      .where(eq(memories.id, current.id));
-  }
-
-  const author = await fetchMemberSummaryInTx(tx, current.authorId);
-  return ok({
-    memory: transition.value.memory,
-    author,
-    now,
-  });
+  const friendship = await findFriendshipInTx(tx, actorId, memory.recipientId, false);
+  return authorizeGalleryAccess(friendship, actorId, memory.recipientId).ok;
 }
 
-async function unhideMemoryInTx(
-  tx: DatabaseTransaction,
-  actorId: MemberId,
-  memoryId: MemoryId,
-  now: UtcTimestamp,
-): Promise<
-  VisibilityUpdateTxOutcome<
-    VisibleMemory,
-    { readonly kind: "MEMORY_NOT_FOUND" } | { readonly kind: "ONLY_RECIPIENT_CAN_UNHIDE" }
-  >
-> {
-  const rows = await tx
-    .select()
-    .from(memories)
-    .where(eq(memories.id, memoryId))
-    .for("update")
-    .limit(1);
+type VisibilityTransitionSpec<
+  TMemory extends HiddenMemory | VisibleMemory,
+  TForbiddenKind extends "ONLY_RECIPIENT_CAN_HIDE" | "ONLY_RECIPIENT_CAN_UNHIDE",
+> = {
+  readonly actorId: MemberId;
+  readonly rawMemoryId: string;
+  readonly forbiddenKind: TForbiddenKind;
+  readonly apply: (
+    current: Memory,
+    now: UtcTimestamp,
+  ) => Result<MemoryVisibilityTransition<TMemory>, string>;
+  readonly hiddenAtColumnValue: (memory: TMemory) => Date | null;
+};
 
-  const row = rows[0];
-  if (row === undefined) {
-    return err({ kind: "MEMORY_NOT_FOUND" });
-  }
-
-  const current = hydrateMemory(row);
-  const transition = unhideMemory(current, actorId);
-  if (!transition.ok) {
-    const observable = await canActorObserveMemoryInTx(tx, actorId, current);
-    return observable
-      ? err({ kind: "ONLY_RECIPIENT_CAN_UNHIDE" })
-      : err({ kind: "MEMORY_NOT_FOUND" });
-  }
-
-  if (transition.value.changed) {
-    await tx.update(memories).set({ hiddenAt: null }).where(eq(memories.id, current.id));
-  }
-
-  const author = await fetchMemberSummaryInTx(tx, current.authorId);
-  return ok({
-    memory: transition.value.memory,
-    author,
-    now,
-  });
-}
-
-async function buildVisibilityView<V extends MemoryVisibility>(
-  imageStore: ImageStore,
-  memory: Omit<Memory, "visibility"> & { readonly visibility: V },
-  author: MemberSummary,
-  now: UtcTimestamp,
+async function runVisibilityTransition<
+  TMemory extends HiddenMemory | VisibleMemory,
+  TForbiddenKind extends "ONLY_RECIPIENT_CAN_HIDE" | "ONLY_RECIPIENT_CAN_UNHIDE",
+>(
+  deps: GalleryServiceDeps,
+  spec: VisibilityTransitionSpec<TMemory, TForbiddenKind>,
 ): Promise<
   Result<
-    GalleryMemoryVisibilityView<V>,
-    { readonly kind: "STORAGE_UNAVAILABLE"; readonly message: string }
+    GalleryMemoryVisibilityView<TMemory["visibility"]>,
+    | { readonly kind: "INVALID_MEMORY_ID"; readonly code: MemoryIdError }
+    | { readonly kind: "MEMORY_NOT_FOUND" }
+    | { readonly kind: TForbiddenKind }
+    | GalleryStorageError
   >
 > {
-  const presigned = await imageStore.presignGetUrl(memory.imageKey, now);
+  const memoryIdResult = createMemoryId(spec.rawMemoryId);
+  if (!memoryIdResult.ok) {
+    return err({ kind: "INVALID_MEMORY_ID", code: memoryIdResult.error });
+  }
+  const memoryId = memoryIdResult.value;
+  const now = deps.clock.now();
+
+  const outcome = await deps.db.db.transaction(async (tx) => {
+    const rows = await tx
+      .select()
+      .from(memories)
+      .where(eq(memories.id, memoryId))
+      .for("update")
+      .limit(1);
+
+    const row = rows[0];
+    if (row === undefined) {
+      return err({ kind: "MEMORY_NOT_FOUND" as const });
+    }
+
+    const current = hydrateMemory(row);
+    const transition = spec.apply(current, now);
+    if (!transition.ok) {
+      const observable = await canNonRecipientObserveMemoryInTx(tx, spec.actorId, current);
+      return observable
+        ? err({ kind: spec.forbiddenKind })
+        : err({ kind: "MEMORY_NOT_FOUND" as const });
+    }
+
+    if (transition.value.changed) {
+      await tx
+        .update(memories)
+        .set({ hiddenAt: spec.hiddenAtColumnValue(transition.value.memory) })
+        .where(eq(memories.id, current.id));
+    }
+
+    const author = await fetchMemberSummaryInTx(tx, current.authorId);
+    return ok({ memory: transition.value.memory, author });
+  });
+
+  if (!outcome.ok) {
+    return outcome;
+  }
+
+  const presigned = await deps.imageStore.presignGetUrl(outcome.value.memory.imageKey, now);
   if (!presigned.ok) {
     return err(mapPresignError(presigned.error));
   }
 
   return ok({
-    id: memory.id,
-    author,
-    caption: memory.caption,
+    id: outcome.value.memory.id,
+    author: outcome.value.author,
+    caption: outcome.value.memory.caption,
     imageUrl: presigned.value,
-    visibility: memory.visibility,
-    createdAt: memory.createdAt,
-    updatedAt: memory.updatedAt,
+    visibility: outcome.value.memory.visibility,
+    createdAt: outcome.value.memory.createdAt,
+    updatedAt: outcome.value.memory.updatedAt,
   });
 }
 
-async function hideGalleryMemory(
+function hideGalleryMemory(
   deps: GalleryServiceDeps,
   actorId: MemberId,
   rawMemoryId: string,
 ): Promise<Result<GalleryMemoryVisibilityView<HiddenMemoryState>, HideMemoryServiceError>> {
-  const memoryIdResult = createMemoryId(rawMemoryId);
-  if (!memoryIdResult.ok) {
-    return err({ kind: "INVALID_MEMORY_ID", code: memoryIdResult.error });
-  }
-
-  const now = deps.clock.now();
-  const outcome = await deps.db.db.transaction((tx) =>
-    hideMemoryInTx(tx, actorId, memoryIdResult.value, now),
-  );
-  if (!outcome.ok) {
-    return outcome;
-  }
-
-  return buildVisibilityView(
-    deps.imageStore,
-    outcome.value.memory,
-    outcome.value.author,
-    outcome.value.now,
-  );
+  return runVisibilityTransition<HiddenMemory, "ONLY_RECIPIENT_CAN_HIDE">(deps, {
+    actorId,
+    rawMemoryId,
+    forbiddenKind: "ONLY_RECIPIENT_CAN_HIDE",
+    apply: (current, now) => hideMemory(current, actorId, now),
+    hiddenAtColumnValue: (memory) => new Date(toEpochMs(memory.visibility.hiddenAt)),
+  });
 }
 
-async function unhideGalleryMemory(
+function unhideGalleryMemory(
   deps: GalleryServiceDeps,
   actorId: MemberId,
   rawMemoryId: string,
 ): Promise<Result<GalleryMemoryVisibilityView<VisibleMemoryState>, UnhideMemoryServiceError>> {
-  const memoryIdResult = createMemoryId(rawMemoryId);
-  if (!memoryIdResult.ok) {
-    return err({ kind: "INVALID_MEMORY_ID", code: memoryIdResult.error });
-  }
-
-  const now = deps.clock.now();
-  const outcome = await deps.db.db.transaction((tx) =>
-    unhideMemoryInTx(tx, actorId, memoryIdResult.value, now),
-  );
-  if (!outcome.ok) {
-    return outcome;
-  }
-
-  return buildVisibilityView(
-    deps.imageStore,
-    outcome.value.memory,
-    outcome.value.author,
-    outcome.value.now,
-  );
+  return runVisibilityTransition<VisibleMemory, "ONLY_RECIPIENT_CAN_UNHIDE">(deps, {
+    actorId,
+    rawMemoryId,
+    forbiddenKind: "ONLY_RECIPIENT_CAN_UNHIDE",
+    apply: (current) => unhideMemory(current, actorId),
+    hiddenAtColumnValue: () => null,
+  });
 }
 
 export function createGalleryService(deps: GalleryServiceDeps): GalleryService {
   return {
+    getOwnGallery: (ownerId) => getOwnGallery(deps, ownerId),
     getGallery: (viewerId, rawOwnerId) => getGallery(deps, viewerId, rawOwnerId),
+    getOwnHiddenMemories: (ownerId) => getOwnHiddenMemories(deps, ownerId),
     getHiddenMemories: (viewerId, rawOwnerId) => getHiddenMemories(deps, viewerId, rawOwnerId),
     hideMemory: (actorId, rawMemoryId) => hideGalleryMemory(deps, actorId, rawMemoryId),
     unhideMemory: (actorId, rawMemoryId) => unhideGalleryMemory(deps, actorId, rawMemoryId),

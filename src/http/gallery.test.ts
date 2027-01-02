@@ -259,17 +259,17 @@ describe("Private Member Gallery and recipient hide/unhide controls", () => {
         email: "stranger@example.com",
         displayName: "Stranger Santos",
       });
-      const pendingUser = await signupMember(app, {
+      const pendingMember = await signupMember(app, {
         handle: "pending_03",
         email: "pending@example.com",
         displayName: "Pending Cruz",
       });
-      const declinedUser = await signupMember(app, {
+      const declinedMember = await signupMember(app, {
         handle: "declined_04",
         email: "declined@example.com",
         displayName: "Declined Lim",
       });
-      const cancelledUser = await signupMember(app, {
+      const cancelledMember = await signupMember(app, {
         handle: "cancelled_05",
         email: "cancelled@example.com",
         displayName: "Cancelled Tan",
@@ -321,20 +321,20 @@ describe("Private Member Gallery and recipient hide/unhide controls", () => {
       // Pending friendship -> 403 in both directions
       const pendingReq = await app.request("/api/friendships/requests", {
         method: "POST",
-        headers: { "content-type": "application/json", cookie: pendingUser.cookie },
+        headers: { "content-type": "application/json", cookie: pendingMember.cookie },
         body: JSON.stringify({ handle: owner.handle }),
       });
       expect(pendingReq.status).toBe(201);
       expect(
         (
           await app.request(`/api/galleries/${owner.id}`, {
-            headers: { cookie: pendingUser.cookie },
+            headers: { cookie: pendingMember.cookie },
           })
         ).status,
       ).toBe(403);
       expect(
         (
-          await app.request(`/api/galleries/${pendingUser.id}`, {
+          await app.request(`/api/galleries/${pendingMember.id}`, {
             headers: { cookie: owner.cookie },
           })
         ).status,
@@ -343,7 +343,7 @@ describe("Private Member Gallery and recipient hide/unhide controls", () => {
       // Declined friendship -> 403
       const declineReq = await app.request("/api/friendships/requests", {
         method: "POST",
-        headers: { "content-type": "application/json", cookie: declinedUser.cookie },
+        headers: { "content-type": "application/json", cookie: declinedMember.cookie },
         body: JSON.stringify({ handle: owner.handle }),
       });
       const declineId = extractFriendshipId(await declineReq.json());
@@ -354,7 +354,7 @@ describe("Private Member Gallery and recipient hide/unhide controls", () => {
       expect(
         (
           await app.request(`/api/galleries/${owner.id}`, {
-            headers: { cookie: declinedUser.cookie },
+            headers: { cookie: declinedMember.cookie },
           })
         ).status,
       ).toBe(403);
@@ -362,18 +362,18 @@ describe("Private Member Gallery and recipient hide/unhide controls", () => {
       // Cancelled friendship -> 403
       const cancelReq = await app.request("/api/friendships/requests", {
         method: "POST",
-        headers: { "content-type": "application/json", cookie: cancelledUser.cookie },
+        headers: { "content-type": "application/json", cookie: cancelledMember.cookie },
         body: JSON.stringify({ handle: owner.handle }),
       });
       const cancelId = extractFriendshipId(await cancelReq.json());
       await app.request(`/api/friendships/${cancelId}/cancel`, {
         method: "POST",
-        headers: { cookie: cancelledUser.cookie },
+        headers: { cookie: cancelledMember.cookie },
       });
       expect(
         (
           await app.request(`/api/galleries/${owner.id}`, {
-            headers: { cookie: cancelledUser.cookie },
+            headers: { cookie: cancelledMember.cookie },
           })
         ).status,
       ).toBe(403);
@@ -989,12 +989,22 @@ describe("Private Member Gallery and recipient hide/unhide controls", () => {
       );
       expect(missingHide.status).toBe(404);
 
-      // Owner hides it, then non-owners cannot unhide it
+      // Owner hides it, then non-owners cannot toggle or probe hidden state
       const ownerHide = await app.request(`/api/memories/${aliceMemory.id}/hide`, {
         method: "POST",
         headers: { cookie: bob.cookie },
       });
       expect(ownerHide.status).toBe(200);
+
+      // Author still receives 403 consistently (does not reveal whether recipient hid it)
+      const authorHideWhileHidden = await app.request(`/api/memories/${aliceMemory.id}/hide`, {
+        method: "POST",
+        headers: { cookie: alice.cookie },
+      });
+      expect(authorHideWhileHidden.status).toBe(403);
+      expect(await authorHideWhileHidden.json()).toMatchObject({
+        error: { code: "ONLY_RECIPIENT_CAN_HIDE" },
+      });
 
       const authorUnhide = await app.request(`/api/memories/${aliceMemory.id}/unhide`, {
         method: "POST",
@@ -1005,13 +1015,23 @@ describe("Private Member Gallery and recipient hide/unhide controls", () => {
         error: { code: "ONLY_RECIPIENT_CAN_UNHIDE" },
       });
 
+      // Another accepted friend receives 404 on hidden Memories (indistinguishable from deleted)
+      const friendHideWhileHidden = await app.request(`/api/memories/${aliceMemory.id}/hide`, {
+        method: "POST",
+        headers: { cookie: charlie.cookie },
+      });
+      expect(friendHideWhileHidden.status).toBe(404);
+      expect(await friendHideWhileHidden.json()).toMatchObject({
+        error: { code: "MEMORY_NOT_FOUND" },
+      });
+
       const friendUnhide = await app.request(`/api/memories/${aliceMemory.id}/unhide`, {
         method: "POST",
         headers: { cookie: charlie.cookie },
       });
-      expect(friendUnhide.status).toBe(403);
+      expect(friendUnhide.status).toBe(404);
       expect(await friendUnhide.json()).toMatchObject({
-        error: { code: "ONLY_RECIPIENT_CAN_UNHIDE" },
+        error: { code: "MEMORY_NOT_FOUND" },
       });
 
       const strangerUnhide = await app.request(`/api/memories/${aliceMemory.id}/unhide`, {

@@ -89,6 +89,29 @@ export type AuthorizedMemoryAssignment = {
 
 export type MemoryAuthorizationError = "SELF_MEMORY_NOT_ALLOWED" | "NOT_ACCEPTED_FRIEND";
 
+function requireAcceptedFriendship(
+  friendship: Friendship | undefined,
+  firstId: MemberId,
+  secondId: MemberId,
+): Result<AcceptedFriendship, "NOT_ACCEPTED_FRIEND"> {
+  if (
+    friendship === undefined ||
+    !isMemberInPair(friendship.pair, firstId) ||
+    !isMemberInPair(friendship.pair, secondId)
+  ) {
+    return err("NOT_ACCEPTED_FRIEND");
+  }
+
+  switch (friendship.status) {
+    case "accepted":
+      return ok(friendship);
+    case "pending":
+    case "declined":
+    case "cancelled":
+      return err("NOT_ACCEPTED_FRIEND");
+  }
+}
+
 export function authorizeMemoryAssignment(
   friendship: Friendship | undefined,
   authorId: MemberId,
@@ -98,22 +121,12 @@ export function authorizeMemoryAssignment(
     return err("SELF_MEMORY_NOT_ALLOWED");
   }
 
-  if (
-    friendship === undefined ||
-    !isMemberInPair(friendship.pair, authorId) ||
-    !isMemberInPair(friendship.pair, recipientId)
-  ) {
-    return err("NOT_ACCEPTED_FRIEND");
+  const accepted = requireAcceptedFriendship(friendship, authorId, recipientId);
+  if (!accepted.ok) {
+    return accepted;
   }
 
-  switch (friendship.status) {
-    case "accepted":
-      return ok({ friendship, authorId, recipientId });
-    case "pending":
-    case "declined":
-    case "cancelled":
-      return err("NOT_ACCEPTED_FRIEND");
-  }
+  return ok({ friendship: accepted.value, authorId, recipientId });
 }
 
 export type CreateMemoryInput = {
@@ -193,22 +206,12 @@ export function authorizeGalleryAccess(
     return ok({ kind: "owner", ownerId });
   }
 
-  if (
-    friendship === undefined ||
-    !isMemberInPair(friendship.pair, viewerId) ||
-    !isMemberInPair(friendship.pair, ownerId)
-  ) {
-    return err("NOT_ACCEPTED_FRIEND");
+  const accepted = requireAcceptedFriendship(friendship, viewerId, ownerId);
+  if (!accepted.ok) {
+    return accepted;
   }
 
-  switch (friendship.status) {
-    case "accepted":
-      return ok({ kind: "accepted_friend", ownerId, viewerId, friendship });
-    case "pending":
-    case "declined":
-    case "cancelled":
-      return err("NOT_ACCEPTED_FRIEND");
-  }
+  return ok({ kind: "accepted_friend", ownerId, viewerId, friendship: accepted.value });
 }
 
 export type AuthorizedHiddenMemoriesAccess = {
