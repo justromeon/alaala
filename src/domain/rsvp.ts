@@ -65,34 +65,46 @@ export function resolveOccurrenceDateForYear(
   }
 }
 
-function mustOccurrenceYear(year: number): OccurrenceYear {
-  const parsed = createOccurrenceYear(year);
-  if (!parsed.ok) {
-    throw new Error(`Resolved occurrence year out of range: ${String(year)}`);
-  }
-  return parsed.value;
-}
+export type ResolveDefaultBreakdownYearError = "OCCURRENCE_YEAR_OUT_OF_RANGE";
 
 export function resolveDefaultBreakdownYear(
   occasion: Pick<RsvpTargetOccasion, "kind" | "date">,
   hostTimezone: IanaTimezone,
   now: UtcTimestamp,
-): OccurrenceYear {
+): Result<OccurrenceYear, ResolveDefaultBreakdownYearError> {
   const anchorYear = extractYearFromPlainDate(occasion.date);
 
   if (occasion.kind === "one_off") {
-    return mustOccurrenceYear(anchorYear);
+    const parsed = createOccurrenceYear(anchorYear);
+    return parsed.ok ? parsed : err("OCCURRENCE_YEAR_OUT_OF_RANGE");
   }
 
   const today = toPlainDateInTimezone(now, hostTimezone);
   const todayYear = extractYearFromPlainDate(today);
-  const startingYear = mustOccurrenceYear(Math.max(todayYear, anchorYear));
-  const observed = observeAnnualDateInYear(occasion.date, startingYear);
-  if (observed >= today) {
-    return startingYear;
+  const startingYearResult = createOccurrenceYear(Math.max(todayYear, anchorYear));
+  if (!startingYearResult.ok) {
+    return err("OCCURRENCE_YEAR_OUT_OF_RANGE");
   }
 
-  return mustOccurrenceYear(startingYear + 1);
+  const observed = observeAnnualDateInYear(occasion.date, startingYearResult.value);
+  if (observed >= today) {
+    return startingYearResult;
+  }
+
+  const nextYearResult = createOccurrenceYear(startingYearResult.value + 1);
+  return nextYearResult.ok ? nextYearResult : err("OCCURRENCE_YEAR_OUT_OF_RANGE");
+}
+
+export function isOccurrenceUpcomingForAudience(
+  occasion: Pick<RsvpTargetOccasion, "lifecycle">,
+  occurrenceDate: PlainDate,
+  hostTimezone: IanaTimezone,
+  now: UtcTimestamp,
+): boolean {
+  if (occasion.lifecycle.status === "cancelled") {
+    return false;
+  }
+  return occurrenceDate >= toPlainDateInTimezone(now, hostTimezone);
 }
 
 export type EvaluateRsvpWindowInput = {

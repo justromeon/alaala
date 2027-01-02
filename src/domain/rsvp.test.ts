@@ -21,6 +21,7 @@ import {
   createRsvpId,
   evaluateRsvpWindow,
   generateRsvpId,
+  isOccurrenceUpcomingForAudience,
   parseRsvpResponse,
   resolveDefaultBreakdownYear,
   resolveOccurrenceDateForYear,
@@ -219,10 +220,10 @@ describe("resolveDefaultBreakdownYear", () => {
 
     expect(
       resolveDefaultBreakdownYear(oneOff, MANILA, mustTimestamp("2027-01-01T00:00:00.000Z")),
-    ).toEqual(mustYear(2026));
+    ).toEqual({ ok: true, value: mustYear(2026) });
   });
 
-  it("returns the current or next upcoming year in the host timezone for annual Occasions", () => {
+  it("returns the current or next upcoming year in the host timezone for annual Occasions and stays total at year 9999", () => {
     const annual: RsvpTargetOccasion = {
       kind: "annual",
       date: mustPlainDate("2020-05-10"),
@@ -232,12 +233,49 @@ describe("resolveDefaultBreakdownYear", () => {
     // 2026-05-10 23:59 in Manila is still 2026-05-10
     expect(
       resolveDefaultBreakdownYear(annual, MANILA, mustTimestamp("2026-05-10T15:59:59.000Z")),
-    ).toEqual(mustYear(2026));
+    ).toEqual({ ok: true, value: mustYear(2026) });
 
     // 2026-05-11 00:00 in Manila rolls over to 2027
     expect(
       resolveDefaultBreakdownYear(annual, MANILA, mustTimestamp("2026-05-10T16:00:00.000Z")),
-    ).toEqual(mustYear(2027));
+    ).toEqual({ ok: true, value: mustYear(2027) });
+
+    // Year 9999 rollover returns an error Result instead of throwing
+    expect(
+      resolveDefaultBreakdownYear(annual, MANILA, mustTimestamp("9999-12-31T12:00:00.000Z")),
+    ).toEqual({ ok: false, error: "OCCURRENCE_YEAR_OUT_OF_RANGE" });
+  });
+
+  it("evaluates whether an occurrence uses the current audience or historical participants", () => {
+    const active = { lifecycle: createActiveOccasionState() };
+    const cancelled = {
+      lifecycle: createCancelledOccasionState(mustTimestamp("2026-05-01T00:00:00.000Z")),
+    };
+
+    expect(
+      isOccurrenceUpcomingForAudience(
+        active,
+        mustPlainDate("2026-05-20"),
+        MANILA,
+        mustTimestamp("2026-05-20T15:59:59.000Z"),
+      ),
+    ).toBe(true);
+    expect(
+      isOccurrenceUpcomingForAudience(
+        active,
+        mustPlainDate("2026-05-20"),
+        MANILA,
+        mustTimestamp("2026-05-20T16:00:00.000Z"),
+      ),
+    ).toBe(false);
+    expect(
+      isOccurrenceUpcomingForAudience(
+        cancelled,
+        mustPlainDate("2026-05-20"),
+        MANILA,
+        mustTimestamp("2026-05-10T00:00:00.000Z"),
+      ),
+    ).toBe(false);
   });
 });
 

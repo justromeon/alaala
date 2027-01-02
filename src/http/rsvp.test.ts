@@ -58,7 +58,6 @@ function buildHarness(
   testDb: TestDatabase,
   options: {
     readonly isoNow?: string;
-    readonly rsvpSigningSecret?: RsvpSigningSecret | undefined;
     readonly omitSecret?: boolean;
   } = {},
 ): {
@@ -68,8 +67,7 @@ function buildHarness(
 } {
   const clock = createFakeClock(mustTimestamp(options.isoNow ?? "2026-05-10T09:00:00.000Z"));
   const emailSender = createFakeEmailSender();
-  const secret =
-    options.omitSecret === true ? undefined : (options.rsvpSigningSecret ?? TEST_RSVP_SECRET);
+  const secret = options.omitSecret === true ? undefined : TEST_RSVP_SECRET;
   const app = createApp({
     db: testDb.client,
     clock,
@@ -1004,5 +1002,161 @@ describe("Prefetcher-safe signed RSVP confirmation and host breakdown", () => {
       { headers: { cookie: bob.cookie } },
     );
     expect(bobBreakdownRes.status).toBe(403);
+  });
+
+  it("preserves past RSVPs on unfriend, excludes unfriended/de-invited members after date passes or cancellation, and returns 400 HTML on malformed POST bodies", async () => {
+    const { app, clock, emailSender } = buildHarness(testDb, {
+      isoNow: "2026-05-10T09:00:00.000Z",
+    });
+
+    const host = await signupMember(app, emailSender, {
+      handle: "alice",
+      email: "alice@example.com",
+      displayName: "Alice",
+      timezone: "UTC",
+      birthdate: "1995-11-20",
+      verify: true,
+    });
+    const bob = await signupMember(app, emailSender, {
+      handle: "bob",
+      email: "bob@example.com",
+      displayName: "Bob",
+      birthdate: "1994-12-10",
+      verify: true,
+    });
+    const carol = await signupMember(app, emailSender, {
+      handle: "carol",
+      email: "carol@example.com",
+      displayName: "Carol",
+      birthdate: "1994-12-15",
+      verify: true,
+    });
+    const dave = await signupMember(app, emailSender, {
+      handle: "dave",
+      email: "dave@example.com",
+      displayName: "Dave",
+      birthdate: "1994-12-20",
+      verify: true,
+    });
+
+    const bobFriendshipId = await makeFriends(app, host, bob);
+    await makeFriends(app, host, carol);
+    await makeFriends(app, host, dave);
+
+    // 1. Past Occasion (2026-05-11): Bob RSVPs Going before it passes
+    const pastOccasionId = await createOccasionViaApi(app, host, {
+      title: "Spring Coffee",
+      recurrence: "one_off",
+      date: "2026-05-11",
+      leadDays: 1,
+      audience: { kind: "all_friends" },
+    });
+    const pastBobToken = signTestToken({
+      occasionId: pastOccasionId,
+      occurrenceYear: 2026,
+      memberId: bob.id,
+    });
+    expect((await postRsvpForm(app, { token: pastBobToken, response: "going" })).status).toBe(200);
+
+    // 2. Upcoming Occasion (2026-05-20): dispatch reminders to Bob, Carol, Dave; Bob & Carol RSVP Going
+    const upcomingOccasionId = await createOccasionViaApi(app, host, {
+      title: "Garden Dinner",
+      recurrence: "one_off",
+      date: "2026-05-20",
+      leadDays: 7,
+      audience: { kind: "selected_friends", inviteeIds: [bob.id, carol.id, dave.id] },
+    });
+
+    // Advance to 2026-05-13T09:00Z -> Spring Coffee (2026-05-11) is now PAST; Garden Dinner (2026-05-20) dispatches
+    clock.set(mustTimestamp("2026-05-13T09:00:00.000Z"));
+    const tick = await runReminderTick({
+      db: testDb.client,
+      clock,
+      emailSender,
+      appBaseUrl: APP_BASE_URL,
+      rsvpSigningSecret: TEST_RSVP_SECRET,
+    });
+    expect(tick.sent).toBe(3);
+
+    const upcomingBobToken = signTestToken({
+      occasionId: upcomingOccasionId,
+      occurrenceYear: 2026,
+      memberId: bob.id,
+    });
+    const upcomingCarolToken = signTestToken({
+      occasionId: upcomingOccasionId,
+      occurrenceYear: 2026,
+      memberId: carol.id,
+    });
+    expect((await postRsvpForm(app, { token: upcomingBobToken, response: "going" })).status).toBe(
+      200,
+    );
+    expect((await postRsvpForm(app, { token: upcomingCarolToken, response: "going" })).status).toBe(
+      200,
+    );
+
+    // Unfriend Bob AFTER Spring Coffee passed, BEFORE Garden Dinner happens
+    expect(
+      (
+        await app.request(`/api/friendships/${bobFriendshipId}`, {
+          method: "DELETE",
+          headers: { cookie: host.cookie },
+        })
+      ).status,
+    ).toBe(200);
+
+    // De-invite Carol from Garden Dinner via PATCH (leaving only Dave)
+    expect(
+      (
+        await app.request(`/api/occasions/${upcomingOccasionId}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json", cookie: host.cookie },
+          body: JSON.stringify({
+            audience: { kind: "selected_friends", inviteeIds: [dave.id] },
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Past RSVP for Spring Coffee is preserved even after unfriending Bob
+    const pastBreakdownRes = await app.request(`/api/occasions/${pastOccasionId}/rsvps`, {
+      headers: { cookie: host.cookie },
+    });
+    expect(pastBreakdownRes.status).toBe(200);
+    expect(await pastBreakdownRes.json()).toMatchObject({
+      breakdown: {
+        counts: { going: 1, notGoing: 0, pending: 0, total: 1 },
+        going: [{ member: { id: bob.id, handle: "bob", displayName: "Bob" } }],
+      },
+    });
+
+    // Advance past Garden Dinner (2026-05-22): neither unfriended Bob nor de-invited Carol reappear!
+    clock.set(mustTimestamp("2026-05-22T09:00:00.000Z"));
+    const expiredGardenBreakdownRes = await app.request(
+      `/api/occasions/${upcomingOccasionId}/rsvps`,
+      { headers: { cookie: host.cookie } },
+    );
+    expect(expiredGardenBreakdownRes.status).toBe(200);
+    expect(await expiredGardenBreakdownRes.json()).toEqual({
+      breakdown: {
+        occasionId: upcomingOccasionId,
+        occurrenceYear: 2026,
+        occurrenceDate: "2026-05-20",
+        counts: { going: 0, notGoing: 0, pending: 1, total: 1 },
+        going: [],
+        notGoing: [],
+        pending: [{ member: { id: dave.id, handle: "dave", displayName: "Dave" } }],
+      },
+    });
+
+    // Malformed multipart POST to /rsvp returns 400 HTML (not 500 JSON)
+    const malformedPost = await app.request("/rsvp", {
+      method: "POST",
+      headers: { "content-type": "multipart/form-data; boundary=broken-boundary" },
+      body: "--wrong-body-without-boundary",
+    });
+    expect(malformedPost.status).toBe(400);
+    expect(malformedPost.headers.get("content-type")).toContain("text/html");
+    expect(await malformedPost.text()).toContain("Invalid RSVP submission");
   });
 });

@@ -11,6 +11,7 @@ import {
   createSafeHttpUrl,
   type OccasionId,
   type OccasionIdError,
+  type OccasionLifecycle,
   type OccasionLinks,
   type OccasionMessage,
   type OccasionTitle,
@@ -19,14 +20,17 @@ import {
 import { createOccurrenceYear, type OccurrenceYear } from "../domain/occasion-reminder";
 import {
   buildRsvpBreakdown,
+  createRsvpId,
   evaluateRsvpWindow,
   generateRsvpId,
+  isOccurrenceUpcomingForAudience,
   parseRsvpResponse,
   resolveDefaultBreakdownYear,
   resolveOccurrenceDateForYear,
   type RsvpBreakdown,
   type RsvpBreakdownMember,
   type RsvpBreakdownResponseRecord,
+  type RsvpId,
   type RsvpResponse,
   type RsvpTargetOccasion,
 } from "../domain/rsvp";
@@ -96,6 +100,7 @@ export type RsvpTokenViewError =
   | { readonly kind: "RSVP_UNCONFIGURED" }
   | { readonly kind: "INVALID_TOKEN" }
   | { readonly kind: "OCCASION_NOT_FOUND" }
+  | { readonly kind: "RECIPIENT_NOT_FOUND" }
   | { readonly kind: "NOT_INVITED" }
   | {
       readonly kind: "OCCASION_CANCELLED";
@@ -104,10 +109,15 @@ export type RsvpTokenViewError =
       readonly occurrenceDate: PlainDate;
     }
   | {
+      readonly kind: "INVALID_OCCURRENCE";
+      readonly occasionTitle: OccasionTitle;
+      readonly host: MemberSummary;
+    }
+  | {
       readonly kind: "RSVP_EXPIRED";
       readonly occasionTitle: OccasionTitle;
       readonly host: MemberSummary;
-      readonly occurrenceDate: PlainDate | undefined;
+      readonly occurrenceDate: PlainDate;
     };
 
 export type SubmitRsvpError =
@@ -205,69 +215,21 @@ function parseOptionalUrlOrThrow(
   return parsed.value;
 }
 
-function hydrateDefaultBirthdayTarget(
-  row: Pick<OccasionWithHostRow, "id" | "recurrenceKind" | "status" | "pausedAt">,
-  date: PlainDate,
-): RsvpTargetOccasion {
-  if (row.recurrenceKind !== "annual") {
-    throw new Error(`Corrupt default birthday recurrence_kind: ${row.id}`);
-  }
-  if (row.status === "active") {
-    return { kind: "default_birthday", date, lifecycle: createActiveOccasionState() };
-  }
-  if (row.status === "paused" && row.pausedAt !== null) {
-    return {
-      kind: "default_birthday",
-      date,
-      lifecycle: createPausedOccasionState(parseTimestampOrThrow(row.pausedAt, "pausedAt", row.id)),
-    };
-  }
-  throw new Error(`Corrupt default birthday status: ${row.id}`);
-}
-
-function hydrateOneOffTarget(
-  row: Pick<OccasionWithHostRow, "id" | "status" | "cancelledAt">,
-  date: PlainDate,
-): RsvpTargetOccasion {
-  if (row.status === "active") {
-    return { kind: "one_off", date, lifecycle: createActiveOccasionState() };
-  }
-  if (row.status === "cancelled" && row.cancelledAt !== null) {
-    return {
-      kind: "one_off",
-      date,
-      lifecycle: createCancelledOccasionState(
-        parseTimestampOrThrow(row.cancelledAt, "cancelledAt", row.id),
-      ),
-    };
-  }
-  throw new Error(`Corrupt one_off occasion status: ${row.id}`);
-}
-
-function hydrateAnnualTarget(
+function hydrateOccasionLifecycle(
   row: Pick<OccasionWithHostRow, "id" | "status" | "pausedAt" | "cancelledAt">,
-  date: PlainDate,
-): RsvpTargetOccasion {
-  if (row.status === "active") {
-    return { kind: "annual", date, lifecycle: createActiveOccasionState() };
+): OccasionLifecycle {
+  if (row.status === "active" && row.pausedAt === null && row.cancelledAt === null) {
+    return createActiveOccasionState();
   }
-  if (row.status === "paused" && row.pausedAt !== null) {
-    return {
-      kind: "annual",
-      date,
-      lifecycle: createPausedOccasionState(parseTimestampOrThrow(row.pausedAt, "pausedAt", row.id)),
-    };
+  if (row.status === "paused" && row.pausedAt !== null && row.cancelledAt === null) {
+    return createPausedOccasionState(parseTimestampOrThrow(row.pausedAt, "pausedAt", row.id));
   }
-  if (row.status === "cancelled" && row.cancelledAt !== null) {
-    return {
-      kind: "annual",
-      date,
-      lifecycle: createCancelledOccasionState(
-        parseTimestampOrThrow(row.cancelledAt, "cancelledAt", row.id),
-      ),
-    };
+  if (row.status === "cancelled" && row.pausedAt === null && row.cancelledAt !== null) {
+    return createCancelledOccasionState(
+      parseTimestampOrThrow(row.cancelledAt, "cancelledAt", row.id),
+    );
   }
-  throw new Error(`Corrupt annual occasion status: ${row.id}`);
+  throw new Error(`Corrupt persisted occasion lifecycle: ${row.id}`);
 }
 
 function hydrateTargetOccasion(
@@ -283,21 +245,35 @@ function hydrateTargetOccasion(
   >,
 ): RsvpTargetOccasion {
   const date = parsePlainDateOrThrow(row.occasionDate, row.id);
+  const lifecycle = hydrateOccasionLifecycle(row);
+
   if (row.isDefaultBirthday) {
-    return hydrateDefaultBirthdayTarget(row, date);
+    if (row.recurrenceKind !== "annual" || lifecycle.status === "cancelled") {
+      throw new Error(`Corrupt default birthday occasion row: ${row.id}`);
+    }
+    return { kind: "default_birthday", date, lifecycle };
   }
+
   if (row.recurrenceKind === "one_off") {
-    return hydrateOneOffTarget(row, date);
+    if (lifecycle.status === "paused") {
+      throw new Error(`Corrupt one_off occasion status: ${row.id}`);
+    }
+    return { kind: "one_off", date, lifecycle };
   }
+
   if (row.recurrenceKind === "annual") {
-    return hydrateAnnualTarget(row, date);
+    return { kind: "annual", date, lifecycle };
   }
+
   throw new Error(`Corrupt occasion recurrence_kind: ${row.id}`);
 }
 
 function hydrateOptionalTextFields(
   row: Pick<OccasionWithHostRow, "id" | "message" | "localTime">,
-): { readonly message: OccasionMessage | undefined; readonly localTime: LocalTime | undefined } {
+): {
+  readonly message: OccasionMessage | undefined;
+  readonly localTime: LocalTime | undefined;
+} {
   let message: OccasionMessage | undefined;
   if (row.message !== null) {
     const parsedMessage = createOccasionMessage(row.message);
@@ -359,6 +335,27 @@ function hydrateOccasionContext(row: OccasionWithHostRow): HydratedOccasionConte
   };
 }
 
+async function loadOccasionHostId(
+  executor: QueryExecutor,
+  occasionId: OccasionId,
+): Promise<MemberId | undefined> {
+  const rows = await executor
+    .select({ hostId: occasions.hostId })
+    .from(occasions)
+    .where(eq(occasions.id, occasionId))
+    .limit(1);
+
+  const row = rows[0];
+  if (row === undefined) {
+    return undefined;
+  }
+  const hostId = createMemberId(row.hostId);
+  if (!hostId.ok) {
+    throw new Error(`Corrupt persisted occasions.host_id: ${occasionId}`);
+  }
+  return hostId.value;
+}
+
 async function loadOccasionWithHost(
   executor: QueryExecutor,
   occasionId: OccasionId,
@@ -414,17 +411,18 @@ async function loadMemberSummary(
   return row === undefined ? undefined : hydrateMemberSummary(row);
 }
 
-async function isMemberInvitedToOccasion(
+async function hasAcceptedFriendship(
   executor: QueryExecutor,
-  occasion: Pick<HydratedOccasionContext, "id" | "host" | "audienceKind">,
+  hostId: MemberId,
   memberId: MemberId,
+  options: { readonly lockShare?: boolean } = {},
 ): Promise<boolean> {
-  const pair = createMemberPair(occasion.host.id, memberId);
+  const pair = createMemberPair(hostId, memberId);
   if (!pair.ok) {
     return false;
   }
 
-  const friendshipRows = await executor
+  const baseQuery = executor
     .select({ id: friendships.id })
     .from(friendships)
     .where(
@@ -436,23 +434,24 @@ async function isMemberInvitedToOccasion(
     )
     .limit(1);
 
-  if (friendshipRows.length === 0) {
-    return false;
-  }
+  const rows = options.lockShare === true ? await baseQuery.for("share") : await baseQuery;
+  return rows.length > 0;
+}
 
-  if (occasion.audienceKind === "all_friends") {
-    return true;
-  }
-
-  const inviteeRows = await executor
+async function isInSelectedFriendsInvitees(
+  executor: QueryExecutor,
+  occasionId: OccasionId,
+  memberId: MemberId,
+): Promise<boolean> {
+  const rows = await executor
     .select({ memberId: occasionInvitees.memberId })
     .from(occasionInvitees)
     .where(
-      and(eq(occasionInvitees.occasionId, occasion.id), eq(occasionInvitees.memberId, memberId)),
+      and(eq(occasionInvitees.occasionId, occasionId), eq(occasionInvitees.memberId, memberId)),
     )
     .limit(1);
 
-  return inviteeRows.length > 0;
+  return rows.length > 0;
 }
 
 async function loadExistingRsvpResponse(
@@ -526,6 +525,20 @@ async function resolveOpenRsvpContext(
   now: UtcTimestamp,
   options: { readonly lockShare?: boolean } = {},
 ): Promise<Result<ResolvedOpenRsvp, RsvpTokenViewError>> {
+  // Lock order when lockShare is enabled: friendships FOR SHARE -> occasions FOR SHARE.
+  // Matches `unfriend` (friendships FOR UPDATE -> occasions FOR UPDATE) so concurrent
+  // unfriend + RSVP POST serialize cleanly without TOCTOU races or deadlocks.
+  let isAcceptedFriend = false;
+  if (options.lockShare === true) {
+    const hostId = await loadOccasionHostId(executor, payload.occasionId);
+    if (hostId === undefined) {
+      return err({ kind: "OCCASION_NOT_FOUND" });
+    }
+    isAcceptedFriend = await hasAcceptedFriendship(executor, hostId, payload.memberId, {
+      lockShare: true,
+    });
+  }
+
   const context = await loadOccasionWithHost(executor, payload.occasionId, options);
   if (context === undefined) {
     return err({ kind: "OCCASION_NOT_FOUND" });
@@ -533,10 +546,18 @@ async function resolveOpenRsvpContext(
 
   const recipient = await loadMemberSummary(executor, payload.memberId);
   if (recipient === undefined) {
-    return err({ kind: "OCCASION_NOT_FOUND" });
+    return err({ kind: "RECIPIENT_NOT_FOUND" });
   }
 
-  const isInvited = await isMemberInvitedToOccasion(executor, context, payload.memberId);
+  if (options.lockShare !== true) {
+    isAcceptedFriend = await hasAcceptedFriendship(executor, context.host.id, payload.memberId);
+  }
+
+  const isInvited =
+    isAcceptedFriend &&
+    (context.audienceKind === "all_friends" ||
+      (await isInSelectedFriendsInvitees(executor, context.id, payload.memberId)));
+
   const window = evaluateRsvpWindow({
     occasion: context.target,
     occurrenceYear: payload.occurrenceYear,
@@ -550,10 +571,9 @@ async function resolveOpenRsvpContext(
       return err({ kind: "NOT_INVITED" });
     case "invalid_occurrence":
       return err({
-        kind: "RSVP_EXPIRED",
+        kind: "INVALID_OCCURRENCE",
         occasionTitle: context.title,
         host: context.host,
-        occurrenceDate: undefined,
       });
     case "cancelled":
       return err({
@@ -616,7 +636,7 @@ async function submitSignedRsvp(
       return resolved;
     }
 
-    const parsedResponse = parseRsvpResponse(rawResponse.trim());
+    const parsedResponse = parseRsvpResponse(rawResponse);
     if (!parsedResponse.ok) {
       const currentResponse = await loadExistingRsvpResponse(tx, verified.value);
       return err({
@@ -723,17 +743,13 @@ async function loadMembersByIds(
   return rows.map((row) => hydrateMemberSummary(row));
 }
 
-async function loadCurrentAudienceMembers(
+async function loadCurrentAudienceMemberIds(
   executor: QueryExecutor,
   context: HydratedOccasionContext,
-): Promise<readonly RsvpBreakdownMember[]> {
+): Promise<readonly MemberId[]> {
   const acceptedFriendIds = await loadAcceptedFriendIds(executor, context.host.id);
-  if (acceptedFriendIds.length === 0) {
-    return [];
-  }
-
-  if (context.audienceKind === "all_friends") {
-    return loadMembersByIds(executor, acceptedFriendIds);
+  if (acceptedFriendIds.length === 0 || context.audienceKind === "all_friends") {
+    return acceptedFriendIds;
   }
 
   const acceptedSet = new Set<MemberId>(acceptedFriendIds);
@@ -753,26 +769,30 @@ async function loadCurrentAudienceMembers(
     }
   }
 
-  return loadMembersByIds(executor, eligibleIds);
+  return eligibleIds;
 }
 
 async function loadHistoricalParticipantMembers(
   executor: QueryExecutor,
-  occasionId: OccasionId,
+  context: HydratedOccasionContext,
   occurrenceYear: OccurrenceYear,
   responses: readonly RsvpBreakdownResponseRecord[],
 ): Promise<readonly RsvpBreakdownMember[]> {
-  const dispatchRows = await executor
-    .select({ recipientMemberId: occasionReminderDispatches.recipientMemberId })
-    .from(occasionReminderDispatches)
-    .where(
-      and(
-        eq(occasionReminderDispatches.occasionId, occasionId),
-        eq(occasionReminderDispatches.occurrenceYear, occurrenceYear),
-        eq(occasionReminderDispatches.status, "sent"),
+  const [dispatchRows, currentAudienceIds] = await Promise.all([
+    executor
+      .select({ recipientMemberId: occasionReminderDispatches.recipientMemberId })
+      .from(occasionReminderDispatches)
+      .where(
+        and(
+          eq(occasionReminderDispatches.occasionId, context.id),
+          eq(occasionReminderDispatches.occurrenceYear, occurrenceYear),
+          eq(occasionReminderDispatches.status, "sent"),
+        ),
       ),
-    );
+    loadCurrentAudienceMemberIds(executor, context),
+  ]);
 
+  const currentAudienceSet = new Set<MemberId>(currentAudienceIds);
   const uniqueIds = new Set<MemberId>();
   for (const response of responses) {
     uniqueIds.add(response.memberId);
@@ -784,7 +804,9 @@ async function loadHistoricalParticipantMembers(
         `Corrupt persisted occasion_reminder_dispatches.recipient_member_id: ${row.recipientMemberId}`,
       );
     }
-    uniqueIds.add(parsedId.value);
+    if (currentAudienceSet.has(parsedId.value)) {
+      uniqueIds.add(parsedId.value);
+    }
   }
 
   return loadMembersByIds(executor, [...uniqueIds]);
@@ -819,6 +841,18 @@ async function loadOccurrenceRsvpResponses(
   });
 }
 
+function resolveTargetBreakdownYear(
+  context: HydratedOccasionContext,
+  explicitYear: OccurrenceYear | undefined,
+  now: UtcTimestamp,
+): Result<OccurrenceYear, "INVALID_OCCURRENCE_YEAR"> {
+  if (explicitYear !== undefined) {
+    return ok(explicitYear);
+  }
+  const defaultYear = resolveDefaultBreakdownYear(context.target, context.hostTimezone, now);
+  return defaultYear.ok ? defaultYear : err("INVALID_OCCURRENCE_YEAR");
+}
+
 async function getHostRsvpBreakdown(
   deps: RsvpServiceDeps,
   actorId: MemberId,
@@ -844,9 +878,12 @@ async function getHostRsvpBreakdown(
   }
 
   const now = deps.clock.now();
-  const occurrenceYear =
-    parsedYearResult.value ??
-    resolveDefaultBreakdownYear(context.target, context.hostTimezone, now);
+  const targetYearResult = resolveTargetBreakdownYear(context, parsedYearResult.value, now);
+  if (!targetYearResult.ok) {
+    return err({ kind: "INVALID_OCCURRENCE_YEAR", code: targetYearResult.error });
+  }
+  const occurrenceYear = targetYearResult.value;
+
   const occurrenceDateResult = resolveOccurrenceDateForYear(context.target, occurrenceYear);
   if (!occurrenceDateResult.ok) {
     return err({ kind: "INVALID_OCCURRENCE_YEAR", code: occurrenceDateResult.error });
@@ -854,13 +891,14 @@ async function getHostRsvpBreakdown(
   const occurrenceDate = occurrenceDateResult.value;
 
   const responses = await loadOccurrenceRsvpResponses(deps.db.db, context.id, occurrenceYear);
-  const today = toPlainDateInTimezone(now, context.hostTimezone);
-  const isUpcomingNonCancelled =
-    context.target.lifecycle.status !== "cancelled" && occurrenceDate >= today;
-
-  const participants = isUpcomingNonCancelled
-    ? await loadCurrentAudienceMembers(deps.db.db, context)
-    : await loadHistoricalParticipantMembers(deps.db.db, context.id, occurrenceYear, responses);
+  const participants = isOccurrenceUpcomingForAudience(
+    context.target,
+    occurrenceDate,
+    context.hostTimezone,
+    now,
+  )
+    ? await loadMembersByIds(deps.db.db, await loadCurrentAudienceMemberIds(deps.db.db, context))
+    : await loadHistoricalParticipantMembers(deps.db.db, context, occurrenceYear, responses);
 
   return ok(
     buildRsvpBreakdown({
@@ -871,6 +909,59 @@ async function getHostRsvpBreakdown(
       responses,
     }),
   );
+}
+
+function parsePersistedRsvpIdAndYear(
+  rawId: string,
+  rawYear: number,
+): { readonly id: RsvpId; readonly occurrenceYear: OccurrenceYear } {
+  const rsvpId = createRsvpId(rawId);
+  const occurrenceYear = createOccurrenceYear(rawYear);
+  if (!rsvpId.ok || !occurrenceYear.ok) {
+    throw new Error(`Corrupt persisted rsvps row: ${rawId}`);
+  }
+  return { id: rsvpId.value, occurrenceYear: occurrenceYear.value };
+}
+
+export async function pruneRemovedInviteeUpcomingRsvpsInTx(
+  tx: DatabaseTransaction,
+  occasion: Pick<RsvpTargetOccasion, "kind" | "date" | "lifecycle"> & { readonly id: OccasionId },
+  retainedInviteeIds: ReadonlySet<MemberId>,
+  todayInHostTimezone: PlainDate,
+): Promise<void> {
+  if (occasion.lifecycle.status === "cancelled") {
+    return;
+  }
+
+  const rows = await tx
+    .select({
+      id: rsvps.id,
+      memberId: rsvps.memberId,
+      occurrenceYear: rsvps.occurrenceYear,
+    })
+    .from(rsvps)
+    .where(eq(rsvps.occasionId, occasion.id));
+
+  const idsToDelete: RsvpId[] = [];
+  for (const row of rows) {
+    const memberId = createMemberId(row.memberId);
+    if (!memberId.ok) {
+      throw new Error(`Corrupt persisted rsvps.member_id: ${row.id}`);
+    }
+    if (retainedInviteeIds.has(memberId.value)) {
+      continue;
+    }
+
+    const parsed = parsePersistedRsvpIdAndYear(row.id, row.occurrenceYear);
+    const dateResult = resolveOccurrenceDateForYear(occasion, parsed.occurrenceYear);
+    if (dateResult.ok && dateResult.value >= todayInHostTimezone) {
+      idsToDelete.push(parsed.id);
+    }
+  }
+
+  if (idsToDelete.length > 0) {
+    await tx.delete(rsvps).where(inArray(rsvps.id, idsToDelete));
+  }
 }
 
 async function deleteUpcomingRsvpsForPairDirectionInTx(
@@ -901,12 +992,9 @@ async function deleteUpcomingRsvpsForPairDirectionInTx(
       ),
     );
 
-  const idsToDelete: string[] = [];
+  const idsToDelete: RsvpId[] = [];
   for (const row of rows) {
-    const yearResult = createOccurrenceYear(row.occurrenceYear);
-    if (!yearResult.ok) {
-      continue;
-    }
+    const parsed = parsePersistedRsvpIdAndYear(row.rsvpId, row.occurrenceYear);
     const target = hydrateTargetOccasion({
       id: row.occasionId,
       isDefaultBirthday: row.isDefaultBirthday,
@@ -916,9 +1004,9 @@ async function deleteUpcomingRsvpsForPairDirectionInTx(
       pausedAt: row.pausedAt,
       cancelledAt: row.cancelledAt,
     });
-    const dateResult = resolveOccurrenceDateForYear(target, yearResult.value);
+    const dateResult = resolveOccurrenceDateForYear(target, parsed.occurrenceYear);
     if (dateResult.ok && dateResult.value >= todayInHostTimezone) {
-      idsToDelete.push(row.rsvpId);
+      idsToDelete.push(parsed.id);
     }
   }
 
@@ -939,9 +1027,13 @@ export function createRsvpUnfriendCleanupHook(deps: {
       .from(members)
       .where(inArray(members.id, [memberLowId, memberHighId]));
 
-    const timezonesById = new Map<string, IanaTimezone>();
+    const timezonesById = new Map<MemberId, IanaTimezone>();
     for (const row of memberRows) {
-      timezonesById.set(row.id, parseTimezoneOrThrow(row.timezone, row.id));
+      const memberId = createMemberId(row.id);
+      if (!memberId.ok) {
+        throw new Error(`Corrupt persisted member id during RSVP unfriend cleanup: ${row.id}`);
+      }
+      timezonesById.set(memberId.value, parseTimezoneOrThrow(row.timezone, row.id));
     }
 
     const lowTimezone = timezonesById.get(memberLowId);

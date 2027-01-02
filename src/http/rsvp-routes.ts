@@ -7,7 +7,7 @@ import type {
   RsvpService,
   RsvpTokenViewError,
 } from "../application/rsvp";
-import type { OccasionLinks } from "../domain/occasion";
+import type { OccasionLinks, SafeHttpUrl } from "../domain/occasion";
 import type { RsvpBreakdown, RsvpResponse } from "../domain/rsvp";
 import { escapeHtml } from "../shared/html";
 import type { SessionAuth } from "./auth-context";
@@ -188,8 +188,8 @@ function formatOccasionDateDisplay(occasion: RsvpOccasionSummary): string {
 
 function collectLinkEntries(
   links: OccasionLinks,
-): readonly { readonly label: string; readonly url: string }[] {
-  const entries: { readonly label: string; readonly url: string }[] = [];
+): readonly { readonly label: string; readonly url: SafeHttpUrl }[] {
+  const entries: { readonly label: string; readonly url: SafeHttpUrl }[] = [];
   if (links.facebookUrl !== undefined) {
     entries.push({ label: "Facebook", url: links.facebookUrl });
   }
@@ -205,10 +205,10 @@ function collectLinkEntries(
   return entries;
 }
 
-function renderLinksSection(links: OccasionLinks): string {
+function renderLinksSection(links: OccasionLinks): string | undefined {
   const entries = collectLinkEntries(links);
   if (entries.length === 0) {
-    return "";
+    return undefined;
   }
   const items = entries
     .map(
@@ -252,7 +252,7 @@ function renderInteractiveRsvpPage(params: {
   }
 
   const linksHtml = renderLinksSection(occasion.links);
-  if (linksHtml.length > 0) {
+  if (linksHtml !== undefined) {
     parts.push(linksHtml);
   }
 
@@ -294,6 +294,7 @@ function renderTokenErrorPage(error: RsvpTokenViewError): RsvpStatusPage {
         ),
       };
     case "OCCASION_NOT_FOUND":
+    case "RECIPIENT_NOT_FOUND":
       return {
         status: 404,
         html: renderRsvpDocument(
@@ -319,21 +320,39 @@ function renderTokenErrorPage(error: RsvpTokenViewError): RsvpStatusPage {
             `<p class="banner banner-error">This Occasion has been cancelled. RSVPs are closed.</p>`,
         ),
       };
-    case "RSVP_EXPIRED": {
-      const dateNote =
-        error.occurrenceDate !== undefined
-          ? ` The Occasion date (${escapeHtml(error.occurrenceDate)}) has already passed.`
-          : "";
+    case "INVALID_OCCURRENCE":
       return {
         status: 410,
         html: renderRsvpDocument(
           `RSVP closed: ${error.occasionTitle}`,
           `<h1>${escapeHtml(error.occasionTitle)}</h1>` +
             `<p class="meta">Hosted by <strong>${escapeHtml(error.host.displayName)}</strong> (@${escapeHtml(error.host.handle)})</p>` +
-            `<p class="banner banner-error">This RSVP link has expired.${dateNote}</p>`,
+            `<p class="banner banner-error">This RSVP link is no longer valid for the Occasion's current schedule.</p>`,
         ),
       };
-    }
+    case "RSVP_EXPIRED":
+      return {
+        status: 410,
+        html: renderRsvpDocument(
+          `RSVP closed: ${error.occasionTitle}`,
+          `<h1>${escapeHtml(error.occasionTitle)}</h1>` +
+            `<p class="meta">Hosted by <strong>${escapeHtml(error.host.displayName)}</strong> (@${escapeHtml(error.host.handle)})</p>` +
+            `<p class="banner banner-error">This RSVP link has expired. The Occasion date (${escapeHtml(error.occurrenceDate)}) has already passed.</p>`,
+        ),
+      };
+  }
+}
+
+async function parseRsvpFormBody(
+  c: Context,
+): Promise<{ readonly token: string; readonly response: string } | undefined> {
+  try {
+    const formBody = await c.req.parseBody();
+    const token = typeof formBody["token"] === "string" ? formBody["token"] : "";
+    const response = typeof formBody["response"] === "string" ? formBody["response"] : "";
+    return { token, response };
+  } catch {
+    return undefined;
   }
 }
 
@@ -341,29 +360,36 @@ function registerSignedRsvpPageRoutes(app: OpenAPIHono, rsvpService: RsvpService
   // Prefetcher-safe signed RSVP routes (ADR-0003: GET renders without mutating, POST records or updates RSVP).
   app.get("/rsvp", async (c) => {
     applyRsvpResponseHeaders(c);
-    const token = c.req.query("token")?.trim() ?? "";
-    const result = await rsvpService.viewSignedRsvp(token);
+    const rawToken = c.req.query("token") ?? "";
+    const result = await rsvpService.viewSignedRsvp(rawToken);
     if (!result.ok) {
       const errorPage = renderTokenErrorPage(result.error);
       return c.html(errorPage.html, errorPage.status);
     }
 
-    return c.html(renderInteractiveRsvpPage({ view: result.value, token }), 200);
+    return c.html(renderInteractiveRsvpPage({ view: result.value, token: rawToken }), 200);
   });
 
   app.post("/rsvp", async (c) => {
     applyRsvpResponseHeaders(c);
-    const formBody = await c.req.parseBody();
-    const rawToken = typeof formBody["token"] === "string" ? formBody["token"].trim() : "";
-    const rawResponse = typeof formBody["response"] === "string" ? formBody["response"] : "";
+    const parsedForm = await parseRsvpFormBody(c);
+    if (parsedForm === undefined) {
+      return c.html(
+        renderRsvpDocument(
+          "Invalid RSVP submission",
+          "<h1>Invalid RSVP submission</h1><p>We could not read your RSVP submission. Open the link from your Occasion Reminder email and try again.</p>",
+        ),
+        400,
+      );
+    }
 
-    const result = await rsvpService.submitSignedRsvp(rawToken, rawResponse);
+    const result = await rsvpService.submitSignedRsvp(parsedForm.token, parsedForm.response);
     if (!result.ok) {
       if (result.error.kind === "INVALID_RESPONSE") {
         return c.html(
           renderInteractiveRsvpPage({
             view: result.error.page,
-            token: rawToken,
+            token: parsedForm.token,
             banner: { kind: "error", text: "Please choose Going or Not Going." },
           }),
           400,
@@ -377,7 +403,7 @@ function registerSignedRsvpPageRoutes(app: OpenAPIHono, rsvpService: RsvpService
     return c.html(
       renderInteractiveRsvpPage({
         view: result.value,
-        token: rawToken,
+        token: parsedForm.token,
         banner: { kind: "saved", text: `Your RSVP has been saved: ${label}.` },
       }),
       200,

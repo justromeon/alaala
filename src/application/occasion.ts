@@ -79,6 +79,7 @@ import {
 } from "../shared/time";
 import { hydrateMemberSummary, type MemberSummary, type UnfriendCleanupHook } from "./friendship";
 import type { Clock } from "./ports";
+import { pruneRemovedInviteeUpcomingRsvpsInTx } from "./rsvp";
 
 export type OccasionAudienceView =
   | { readonly kind: "all_friends" }
@@ -1185,6 +1186,7 @@ async function persistUpdatedOccasionInTx(
   tx: DatabaseTransaction,
   updated: Occasion,
   audienceUpdated: boolean,
+  now: UtcTimestamp,
   nowDate: Date,
 ): Promise<void> {
   await tx
@@ -1217,6 +1219,13 @@ async function persistUpdatedOccasionInTx(
         memberId,
         createdAt: nowDate,
       })),
+    );
+    const hostTimezone = await fetchMemberTimezoneInTx(tx, updated.hostId);
+    await pruneRemovedInviteeUpcomingRsvpsInTx(
+      tx,
+      updated,
+      new Set<MemberId>(updated.audience.inviteeIds),
+      toPlainDateInTimezone(now, hostTimezone),
     );
   }
 }
@@ -1332,7 +1341,13 @@ async function updateOccasion(
       }
     }
 
-    await persistUpdatedOccasionInTx(tx, updated.value, resolvedAudience !== undefined, nowDate);
+    await persistUpdatedOccasionInTx(
+      tx,
+      updated.value,
+      resolvedAudience !== undefined,
+      now,
+      nowDate,
+    );
 
     const nextInviteesMap = await fetchInviteesByOccasionId(tx, [updated.value.id]);
     return ok(buildOccasionView(updated.value, nextInviteesMap.get(updated.value.id) ?? []));
