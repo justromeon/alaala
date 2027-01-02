@@ -42,7 +42,12 @@ export const createOccurrenceYear = createBrandedValidator<
   return ok(input);
 });
 
-export type SchedulableOccasion = Pick<Occasion, "kind" | "date" | "leadDays" | "lifecycle">;
+type DistributivePick<T, K extends keyof T> = T extends unknown ? Pick<T, K> : never;
+
+export type SchedulableOccasion = DistributivePick<
+  Occasion,
+  "kind" | "date" | "leadDays" | "lifecycle"
+>;
 
 export type ScheduledOccurrence = {
   readonly occurrenceYear: OccurrenceYear;
@@ -73,6 +78,7 @@ function getWallClockFormatter(timezone: IanaTimezone): Intl.DateTimeFormat {
 
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone,
+    era: "short",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -163,8 +169,11 @@ function extractNumericPart(
 
 function getZonedWallClockMs(epochMs: number, timezone: IanaTimezone): number {
   const parts = getWallClockFormatter(timezone).formatToParts(new Date(epochMs));
+  const era = parts.find((part) => part.type === "era")?.value;
+  const rawYear = extractNumericPart(parts, "year", timezone);
+  const astronomicalYear = era?.startsWith("B") === true ? 1 - rawYear : rawYear;
   return utcWallMs(
-    extractNumericPart(parts, "year", timezone),
+    astronomicalYear,
     extractNumericPart(parts, "month", timezone),
     extractNumericPart(parts, "day", timezone),
     extractNumericPart(parts, "hour", timezone),

@@ -1,4 +1,5 @@
 import { serve } from "@hono/node-server";
+import type { EmailSender } from "./application/ports";
 import { startReminderWorkerLoop, type ReminderWorkerLoop } from "./application/reminder-worker";
 import { loadDotEnvIfPresent, parseEnv, type AppEnv } from "./config/env";
 import { createApp } from "./http/app";
@@ -10,7 +11,6 @@ import {
   unconfiguredEmailSender,
   unconfiguredImageStore,
 } from "./infrastructure/unconfigured-adapters";
-import type { EmailSender } from "./application/ports";
 import { secondsToMilliseconds } from "./shared/time";
 
 function maybeStartInProcessReminderWorker(
@@ -18,32 +18,32 @@ function maybeStartInProcessReminderWorker(
   db: DatabaseClient,
   emailSender: EmailSender,
 ): ReminderWorkerLoop | undefined {
-  if (!env.reminderWorker.inProcess || env.rsvpSigningSecret === undefined) {
-    return undefined;
+  switch (env.reminderWorker.kind) {
+    case "disabled":
+      return undefined;
+    case "in_process":
+      console.log(
+        `In-process reminder worker enabled (poll interval: ${String(env.reminderWorker.pollIntervalSeconds)}s)`,
+      );
+      return startReminderWorkerLoop({
+        db,
+        clock: systemClock,
+        emailSender,
+        appBaseUrl: env.appBaseUrl,
+        rsvpSigningSecret: env.reminderWorker.rsvpSigningSecret,
+        pollIntervalMs: secondsToMilliseconds(env.reminderWorker.pollIntervalSeconds),
+        onTickComplete: (summary) => {
+          if (summary.dueOccasions > 0 || summary.failed > 0) {
+            console.log(
+              `In-process reminder tick at ${summary.evaluatedAt}: due=${String(summary.dueOccasions)} sent=${String(summary.sent)} failed=${String(summary.failed)}`,
+            );
+          }
+        },
+        onTickError: (error) => {
+          console.error("In-process reminder worker tick failed:", error);
+        },
+      });
   }
-
-  console.log(
-    `In-process reminder worker enabled (poll interval: ${String(env.reminderWorker.pollIntervalSeconds)}s)`,
-  );
-
-  return startReminderWorkerLoop({
-    db,
-    clock: systemClock,
-    emailSender,
-    appBaseUrl: env.appBaseUrl,
-    rsvpSigningSecret: env.rsvpSigningSecret,
-    pollIntervalMs: secondsToMilliseconds(env.reminderWorker.pollIntervalSeconds),
-    onTickComplete: (summary) => {
-      if (summary.dueOccasions > 0 || summary.failed > 0) {
-        console.log(
-          `In-process reminder tick at ${summary.evaluatedAt}: due=${String(summary.dueOccasions)} sent=${String(summary.sent)} failed=${String(summary.failed)}`,
-        );
-      }
-    },
-    onTickError: (error) => {
-      console.error("In-process reminder worker tick failed:", error);
-    },
-  });
 }
 
 function startServer(): void {
@@ -97,16 +97,26 @@ function startServer(): void {
     }
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down...`);
-    server.close(() => {
-      void (reminderLoop?.stop() ?? Promise.resolve())
-        .then(() => {
-          s3ImageStore?.close();
-          return db.close();
-        })
-        .then(() => {
-          process.exit(0);
-        });
+
+    const stopLoop = reminderLoop?.stop() ?? Promise.resolve();
+    const closeServer = new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
     });
+
+    void Promise.all([closeServer, stopLoop])
+      .then(() => {
+        s3ImageStore?.close();
+        return db.close();
+      })
+      .then(() => {
+        process.exit(0);
+      })
+      .catch((error: unknown) => {
+        console.error("Error during server shutdown:", error);
+        process.exit(1);
+      });
   };
 
   process.on("SIGINT", () => {

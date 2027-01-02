@@ -86,12 +86,16 @@ export type ReminderWorkerLoop = {
   readonly stop: () => Promise<void>;
 };
 
+type VerifiedHost = {
+  readonly id: MemberId;
+  readonly displayName: DisplayName;
+  readonly handle: Handle;
+  readonly timezone: IanaTimezone;
+};
+
 type ActiveOccasionWithHost = {
   readonly id: OccasionId;
-  readonly hostId: MemberId;
-  readonly hostDisplayName: DisplayName;
-  readonly hostHandle: Handle;
-  readonly hostTimezone: IanaTimezone;
+  readonly host: VerifiedHost;
   readonly kind: "one_off" | "annual" | "default_birthday";
   readonly title: OccasionTitle;
   readonly message: OccasionMessage | undefined;
@@ -135,15 +139,16 @@ type RecipientRow = {
 };
 
 type ClaimDispatchOutcome =
-  | { readonly kind: "claimed"; readonly dispatchId: string }
+  | {
+      readonly kind: "claimed";
+      readonly dispatchId: string;
+      readonly occasion: ActiveOccasionWithHost;
+      readonly occurrence: ScheduledOccurrence;
+    }
   | { readonly kind: "already_dispatched" }
   | { readonly kind: "ineligible" };
 
-type MutableTickCounters = {
-  sent: number;
-  failed: number;
-  skippedAlreadyDispatched: number;
-};
+type DispatchOutcome = "sent" | "failed" | "skipped_already_dispatched" | "ineligible";
 
 function parsePersistedUrl(
   raw: string | null,
@@ -161,9 +166,12 @@ function parsePersistedUrl(
 }
 
 function resolveOccasionKind(
-  row: ActiveOccasionQueryRow,
+  row: Pick<ActiveOccasionQueryRow, "id" | "isDefaultBirthday" | "recurrenceKind">,
 ): "one_off" | "annual" | "default_birthday" {
   if (row.isDefaultBirthday) {
+    if (row.recurrenceKind !== "annual") {
+      throw new Error(`Corrupt default birthday occasion row: ${row.id}`);
+    }
     return "default_birthday";
   }
   if (row.recurrenceKind === "one_off" || row.recurrenceKind === "annual") {
@@ -172,14 +180,18 @@ function resolveOccasionKind(
   throw new Error(`Corrupt recurrence_kind for occasion ${row.id}: ${row.recurrenceKind}`);
 }
 
-function resolveAudienceKind(row: ActiveOccasionQueryRow): "all_friends" | "selected_friends" {
+function resolveAudienceKind(
+  row: Pick<ActiveOccasionQueryRow, "id" | "audienceKind">,
+): "all_friends" | "selected_friends" {
   if (row.audienceKind === "all_friends" || row.audienceKind === "selected_friends") {
     return row.audienceKind;
   }
   throw new Error(`Corrupt audience_kind for occasion ${row.id}: ${row.audienceKind}`);
 }
 
-function hydrateOptionalOccasionDetails(row: ActiveOccasionQueryRow): {
+function hydrateOptionalOccasionDetails(
+  row: Pick<ActiveOccasionQueryRow, "id" | "message" | "localTime">,
+): {
   readonly message: OccasionMessage | undefined;
   readonly localTime: LocalTime | undefined;
 } {
@@ -230,10 +242,12 @@ function hydrateActiveOccasionWithHost(row: ActiveOccasionQueryRow): ActiveOccas
   const optionalDetails = hydrateOptionalOccasionDetails(row);
   return {
     id: id.value,
-    hostId: hostId.value,
-    hostDisplayName: hostDisplayName.value,
-    hostHandle: hostHandle.value,
-    hostTimezone: hostTimezone.value,
+    host: {
+      id: hostId.value,
+      displayName: hostDisplayName.value,
+      handle: hostHandle.value,
+      timezone: hostTimezone.value,
+    },
     kind: resolveOccasionKind(row),
     title: title.value,
     message: optionalDetails.message,
@@ -262,6 +276,23 @@ function hydrateRecipient(row: RecipientRow): VerifiedRecipient {
     email: email.value,
     displayName: displayName.value,
   };
+}
+
+function toSchedulableActiveOccasion(occasion: ActiveOccasionWithHost): SchedulableOccasion {
+  const lifecycle = createActiveOccasionState();
+  switch (occasion.kind) {
+    case "one_off":
+      return { kind: "one_off", date: occasion.date, leadDays: occasion.leadDays, lifecycle };
+    case "annual":
+      return { kind: "annual", date: occasion.date, leadDays: occasion.leadDays, lifecycle };
+    case "default_birthday":
+      return {
+        kind: "default_birthday",
+        date: occasion.date,
+        leadDays: occasion.leadDays,
+        lifecycle,
+      };
+  }
 }
 
 async function loadActiveOccasionsForVerifiedHosts(
@@ -329,7 +360,7 @@ async function loadVerifiedRecipientsForOccasion(
   db: DatabaseClient,
   occasion: ActiveOccasionWithHost,
 ): Promise<readonly VerifiedRecipient[]> {
-  const acceptedFriendIds = await loadAcceptedFriendIds(db, occasion.hostId);
+  const acceptedFriendIds = await loadAcceptedFriendIds(db, occasion.host.id);
   if (acceptedFriendIds.length === 0) {
     return [];
   }
@@ -371,9 +402,15 @@ async function loadVerifiedRecipientsForOccasion(
   return recipientRows.map(hydrateRecipient);
 }
 
-async function verifyActiveEligibilityInTx(
+type HostProfileRow = {
+  readonly id: string;
+  readonly displayName: string;
+  readonly handle: string;
+  readonly timezone: string;
+};
+
+async function lockAcceptedFriendshipInTx(
   tx: DatabaseTransaction,
-  occasionId: OccasionId,
   hostId: MemberId,
   recipientId: MemberId,
 ): Promise<boolean> {
@@ -395,44 +432,103 @@ async function verifyActiveEligibilityInTx(
     )
     .for("share")
     .limit(1);
-  if (friendshipRows.length === 0) {
-    return false;
+  return friendshipRows.length > 0;
+}
+
+async function loadVerifiedHostIfPairVerifiedInTx(
+  tx: DatabaseTransaction,
+  hostId: MemberId,
+  recipientId: MemberId,
+): Promise<HostProfileRow | undefined> {
+  const verifiedMembers = await tx
+    .select({
+      id: members.id,
+      displayName: members.displayName,
+      handle: members.handle,
+      timezone: members.timezone,
+    })
+    .from(members)
+    .where(and(inArray(members.id, [hostId, recipientId]), isNotNull(members.emailVerifiedAt)));
+  if (verifiedMembers.length !== 2) {
+    return undefined;
+  }
+  return verifiedMembers.find((member) => member.id === hostId);
+}
+
+async function isSelectedInviteeInTx(
+  tx: DatabaseTransaction,
+  occasionId: OccasionId,
+  recipientId: MemberId,
+): Promise<boolean> {
+  const inviteeRows = await tx
+    .select({ memberId: occasionInvitees.memberId })
+    .from(occasionInvitees)
+    .where(
+      and(eq(occasionInvitees.occasionId, occasionId), eq(occasionInvitees.memberId, recipientId)),
+    )
+    .limit(1);
+  return inviteeRows.length > 0;
+}
+
+async function lockEligibleDueOccasionInTx(
+  tx: DatabaseTransaction,
+  params: {
+    readonly occasionId: OccasionId;
+    readonly hostId: MemberId;
+    readonly recipientId: MemberId;
+    readonly claimedAt: UtcTimestamp;
+  },
+): Promise<
+  | { readonly occasion: ActiveOccasionWithHost; readonly occurrence: ScheduledOccurrence }
+  | undefined
+> {
+  if (!(await lockAcceptedFriendshipInTx(tx, params.hostId, params.recipientId))) {
+    return undefined;
   }
 
   const occasionRows = await tx
-    .select({ status: occasions.status, audienceKind: occasions.audienceKind })
+    .select()
     .from(occasions)
-    .where(and(eq(occasions.id, occasionId), eq(occasions.hostId, hostId)))
+    .where(and(eq(occasions.id, params.occasionId), eq(occasions.hostId, params.hostId)))
     .for("share")
     .limit(1);
   const occasionRow = occasionRows[0];
   if (occasionRow?.status !== "active") {
-    return false;
+    return undefined;
   }
 
-  const verifiedMembers = await tx
-    .select({ id: members.id })
-    .from(members)
-    .where(and(inArray(members.id, [hostId, recipientId]), isNotNull(members.emailVerifiedAt)));
-  if (verifiedMembers.length !== 2) {
-    return false;
+  const hostRow = await loadVerifiedHostIfPairVerifiedInTx(tx, params.hostId, params.recipientId);
+  if (hostRow === undefined) {
+    return undefined;
   }
 
-  if (occasionRow.audienceKind === "selected_friends") {
-    const inviteeRows = await tx
-      .select({ memberId: occasionInvitees.memberId })
-      .from(occasionInvitees)
-      .where(
-        and(
-          eq(occasionInvitees.occasionId, occasionId),
-          eq(occasionInvitees.memberId, recipientId),
-        ),
-      )
-      .limit(1);
-    return inviteeRows.length > 0;
+  if (
+    occasionRow.audienceKind === "selected_friends" &&
+    !(await isSelectedInviteeInTx(tx, params.occasionId, params.recipientId))
+  ) {
+    return undefined;
   }
 
-  return true;
+  const freshOccasion = hydrateActiveOccasionWithHost({
+    ...occasionRow,
+    hostDisplayName: hostRow.displayName,
+    hostHandle: hostRow.handle,
+    hostTimezone: hostRow.timezone,
+  });
+
+  const evaluation = evaluateOccasionReminderSchedule(
+    toSchedulableActiveOccasion(freshOccasion),
+    freshOccasion.host.timezone,
+    params.claimedAt,
+  );
+  if (evaluation.kind !== "due") {
+    return undefined;
+  }
+
+  return {
+    occasion: freshOccasion,
+    occurrence: evaluation.occurrence,
+  };
 }
 
 async function claimDispatchInTx(
@@ -441,21 +537,14 @@ async function claimDispatchInTx(
     readonly occasionId: OccasionId;
     readonly hostId: MemberId;
     readonly recipientId: MemberId;
-    readonly occurrence: ScheduledOccurrence;
     readonly claimedAt: UtcTimestamp;
   },
 ): Promise<ClaimDispatchOutcome> {
   const claimedAtDate = new Date(toEpochMs(params.claimedAt));
-  const scheduledForDate = new Date(toEpochMs(params.occurrence.scheduledFor));
 
   return db.db.transaction(async (tx) => {
-    const eligible = await verifyActiveEligibilityInTx(
-      tx,
-      params.occasionId,
-      params.hostId,
-      params.recipientId,
-    );
-    if (!eligible) {
+    const verifiedDue = await lockEligibleDueOccasionInTx(tx, params);
+    if (verifiedDue === undefined) {
       return { kind: "ineligible" };
     }
 
@@ -464,11 +553,11 @@ async function claimDispatchInTx(
       .insert(occasionReminderDispatches)
       .values({
         id: dispatchId,
-        occasionId: params.occasionId,
-        occurrenceYear: params.occurrence.occurrenceYear,
+        occasionId: verifiedDue.occasion.id,
+        occurrenceYear: verifiedDue.occurrence.occurrenceYear,
         recipientMemberId: params.recipientId,
         status: "pending",
-        scheduledFor: scheduledForDate,
+        scheduledFor: new Date(toEpochMs(verifiedDue.occurrence.scheduledFor)),
         sentAt: null,
         failedAt: null,
         failureReason: null,
@@ -488,7 +577,12 @@ async function claimDispatchInTx(
     if (row === undefined) {
       return { kind: "already_dispatched" };
     }
-    return { kind: "claimed", dispatchId: row.id };
+    return {
+      kind: "claimed",
+      dispatchId: row.id,
+      occasion: verifiedDue.occasion,
+      occurrence: verifiedDue.occurrence,
+    };
   });
 }
 
@@ -520,14 +614,14 @@ function buildReminderEmail(params: {
   const { occasion, occurrence, recipient, rsvpUrl } = params;
   const dateDisplay =
     occasion.localTime !== undefined
-      ? `${occurrence.occurrenceDate} at ${occasion.localTime} (${occasion.hostTimezone})`
-      : `${occurrence.occurrenceDate} (${occasion.hostTimezone})`;
+      ? `${occurrence.occurrenceDate} at ${occasion.localTime} (${occasion.host.timezone})`
+      : `${occurrence.occurrenceDate} (${occasion.host.timezone})`;
   const links = collectLinkEntries(occasion.links);
 
   const textLines: string[] = [
     `Hi ${recipient.displayName},`,
     "",
-    `Reminder from ${occasion.hostDisplayName} (@${occasion.hostHandle}):`,
+    `Reminder from ${occasion.host.displayName} (@${occasion.host.handle}):`,
     occasion.title,
     `Date: ${dateDisplay}`,
   ];
@@ -544,7 +638,7 @@ function buildReminderEmail(params: {
 
   const htmlParts: string[] = [
     `<p>Hi ${escapeHtml(recipient.displayName)},</p>`,
-    `<p>Reminder from <strong>${escapeHtml(occasion.hostDisplayName)}</strong> (@${escapeHtml(occasion.hostHandle)}):</p>`,
+    `<p>Reminder from <strong>${escapeHtml(occasion.host.displayName)}</strong> (@${escapeHtml(occasion.host.handle)}):</p>`,
     `<h2>${escapeHtml(occasion.title)}</h2>`,
     `<p><strong>Date:</strong> ${escapeHtml(dateDisplay)}</p>`,
   ];
@@ -610,40 +704,37 @@ async function markDispatchFailed(
 async function dispatchSingleReminder(
   deps: ReminderWorkerDeps,
   normalizedAppBaseUrl: string,
-  occasion: ActiveOccasionWithHost,
-  occurrence: ScheduledOccurrence,
+  occasionId: OccasionId,
+  hostId: MemberId,
   recipient: VerifiedRecipient,
-  counters: MutableTickCounters,
-): Promise<void> {
+): Promise<DispatchOutcome> {
   const claim = await claimDispatchInTx(deps.db, {
-    occasionId: occasion.id,
-    hostId: occasion.hostId,
+    occasionId,
+    hostId,
     recipientId: recipient.id,
-    occurrence,
     claimedAt: deps.clock.now(),
   });
 
   switch (claim.kind) {
     case "ineligible":
-      return;
+      return "ineligible";
     case "already_dispatched":
-      counters.skippedAlreadyDispatched += 1;
-      return;
+      return "skipped_already_dispatched";
     case "claimed":
       break;
   }
 
   const token = signRsvpToken(
     {
-      occasionId: occasion.id,
-      occurrenceYear: occurrence.occurrenceYear,
+      occasionId: claim.occasion.id,
+      occurrenceYear: claim.occurrence.occurrenceYear,
       memberId: recipient.id,
     },
     deps.rsvpSigningSecret,
   );
   const email = buildReminderEmail({
-    occasion,
-    occurrence,
+    occasion: claim.occasion,
+    occurrence: claim.occurrence,
     recipient,
     rsvpUrl: buildRsvpUrl(normalizedAppBaseUrl, token),
   });
@@ -660,40 +751,28 @@ async function dispatchSingleReminder(
 
   if (failureReason === undefined) {
     await markDispatchSent(deps.db, claim.dispatchId, deps.clock.now());
-    counters.sent += 1;
-    return;
+    return "sent";
   }
 
   await markDispatchFailed(deps.db, claim.dispatchId, deps.clock.now(), failureReason);
-  counters.failed += 1;
+  return "failed";
 }
 
-export async function runReminderTick(deps: ReminderWorkerDeps): Promise<ReminderTickSummary> {
-  const normalizedBase = normalizeAppBaseUrl(deps.appBaseUrl);
-  if (!normalizedBase.ok) {
-    throw new Error(`Invalid appBaseUrl for reminder worker: ${deps.appBaseUrl}`);
-  }
-
+async function runReminderTickWithNormalizedBase(
+  deps: ReminderWorkerDeps,
+  normalizedAppBaseUrl: string,
+): Promise<ReminderTickSummary> {
   const evaluatedAt = deps.clock.now();
   const activeOccasions = await loadActiveOccasionsForVerifiedHosts(deps.db);
   let dueOccasions = 0;
-  const counters: MutableTickCounters = {
-    sent: 0,
-    failed: 0,
-    skippedAlreadyDispatched: 0,
-  };
+  let sent = 0;
+  let failed = 0;
+  let skippedAlreadyDispatched = 0;
 
   for (const occasion of activeOccasions) {
-    const schedulable: SchedulableOccasion = {
-      kind: occasion.kind,
-      date: occasion.date,
-      leadDays: occasion.leadDays,
-      lifecycle: createActiveOccasionState(),
-    };
-
     const evaluation = evaluateOccasionReminderSchedule(
-      schedulable,
-      occasion.hostTimezone,
+      toSchedulableActiveOccasion(occasion),
+      occasion.host.timezone,
       evaluatedAt,
     );
     if (evaluation.kind !== "due") {
@@ -703,14 +782,26 @@ export async function runReminderTick(deps: ReminderWorkerDeps): Promise<Reminde
     dueOccasions += 1;
     const recipients = await loadVerifiedRecipientsForOccasion(deps.db, occasion);
     for (const recipient of recipients) {
-      await dispatchSingleReminder(
+      const outcome = await dispatchSingleReminder(
         deps,
-        normalizedBase.value,
-        occasion,
-        evaluation.occurrence,
+        normalizedAppBaseUrl,
+        occasion.id,
+        occasion.host.id,
         recipient,
-        counters,
       );
+      switch (outcome) {
+        case "sent":
+          sent += 1;
+          break;
+        case "failed":
+          failed += 1;
+          break;
+        case "skipped_already_dispatched":
+          skippedAlreadyDispatched += 1;
+          break;
+        case "ineligible":
+          break;
+      }
     }
   }
 
@@ -718,10 +809,18 @@ export async function runReminderTick(deps: ReminderWorkerDeps): Promise<Reminde
     evaluatedAt,
     activeOccasionsChecked: activeOccasions.length,
     dueOccasions,
-    sent: counters.sent,
-    failed: counters.failed,
-    skippedAlreadyDispatched: counters.skippedAlreadyDispatched,
+    sent,
+    failed,
+    skippedAlreadyDispatched,
   };
+}
+
+export async function runReminderTick(deps: ReminderWorkerDeps): Promise<ReminderTickSummary> {
+  const normalizedBase = normalizeAppBaseUrl(deps.appBaseUrl);
+  if (!normalizedBase.ok) {
+    throw new Error(`Invalid appBaseUrl for reminder worker: ${deps.appBaseUrl}`);
+  }
+  return runReminderTickWithNormalizedBase(deps, normalizedBase.value);
 }
 
 function scheduleAfter(delayMs: Milliseconds, callback: () => void): ReturnType<typeof setTimeout> {
@@ -733,6 +832,7 @@ export function startReminderWorkerLoop(options: ReminderWorkerLoopOptions): Rem
   if (!normalizedBase.ok) {
     throw new Error(`Invalid appBaseUrl for reminder worker loop: ${options.appBaseUrl}`);
   }
+  const normalizedAppBaseUrl = normalizedBase.value;
 
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -753,7 +853,7 @@ export function startReminderWorkerLoop(options: ReminderWorkerLoopOptions): Rem
       return;
     }
 
-    inFlightTick = runReminderTick(options)
+    inFlightTick = runReminderTickWithNormalizedBase(options, normalizedAppBaseUrl)
       .then((summary) => {
         options.onTickComplete?.(summary);
       })

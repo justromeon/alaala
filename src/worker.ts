@@ -7,7 +7,6 @@ import { loadDotEnvIfPresent, parseWorkerEnv } from "./config/env";
 import { systemClock } from "./infrastructure/clock";
 import { createDatabaseClient } from "./infrastructure/db/client";
 import { createSmtpEmailSender } from "./infrastructure/email/smtp-email-sender";
-import { unconfiguredEmailSender } from "./infrastructure/unconfigured-adapters";
 import { secondsToMilliseconds } from "./shared/time";
 
 function formatTickSummary(summary: ReminderTickSummary): string {
@@ -31,8 +30,7 @@ async function runStandaloneWorker(): Promise<void> {
       console.error("Idle PostgreSQL client error:", error);
     },
   });
-  const emailSender =
-    env.smtp !== undefined ? createSmtpEmailSender(env.smtp) : unconfiguredEmailSender;
+  const emailSender = createSmtpEmailSender(env.smtp);
 
   const deps = {
     db,
@@ -81,6 +79,10 @@ async function runStandaloneWorker(): Promise<void> {
       .then(() => db.close())
       .then(() => {
         process.exit(0);
+      })
+      .catch((error: unknown) => {
+        console.error("Error during reminder worker shutdown:", error);
+        process.exit(1);
       });
   };
 

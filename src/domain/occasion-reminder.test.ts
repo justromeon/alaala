@@ -232,6 +232,15 @@ describe("resolveReminderDispatchInstant", () => {
     ).toEqual({ ok: true, value: "2026-01-14T19:15:00.000Z" });
   });
 
+  it("handles year 0001-01-01 without confusing 1 BC negative probes with 1 AD", () => {
+    expect(
+      resolveReminderDispatchInstant(mustPlainDate("0001-01-01"), mustTimezone("UTC")),
+    ).toEqual({
+      ok: true,
+      value: "0001-01-01T09:00:00.000Z",
+    });
+  });
+
   it("resolves skipped calendar days (e.g. Pacific/Apia 2011-12-30) deterministically to the first valid instant after the gap", () => {
     const resolved = resolveReminderDispatchInstant(
       mustPlainDate("2011-12-30"),
@@ -453,11 +462,11 @@ describe("scheduling property invariants (fast-check)", () => {
 
           expect(formatZonedWallClock(resolved.value, timezone)).toBe(`${date}T09:00:00`);
 
-          const nextDayResult = subtractCalendarDays(date, mustLeadDays(1));
-          expect(nextDayResult.ok).toBe(true);
-          if (!nextDayResult.ok) return;
+          const prevDayResult = subtractCalendarDays(date, mustLeadDays(1));
+          expect(prevDayResult.ok).toBe(true);
+          if (!prevDayResult.ok) return;
 
-          const prevResolved = resolveReminderDispatchInstant(nextDayResult.value, timezone);
+          const prevResolved = resolveReminderDispatchInstant(prevDayResult.value, timezone);
           expect(prevResolved.ok).toBe(true);
           if (!prevResolved.ok) return;
 

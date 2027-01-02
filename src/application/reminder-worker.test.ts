@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createFriendshipService } from "./friendship";
 import { createMemberAuthService } from "./member-auth";
-import { createOccasionService } from "./occasion";
+import { createOccasionService, createOccasionUnfriendCleanupHook } from "./occasion";
 import type { EmailMessage, EmailSender } from "./ports";
 import {
   runReminderTick,
@@ -82,6 +82,7 @@ function createHarness(testDb: TestDatabase, initialNow: string) {
   const friendshipService = createFriendshipService({
     db: testDb.client,
     clock,
+    onUnfriendCleanup: [createOccasionUnfriendCleanupHook({ clock })],
   });
   const occasionService = createOccasionService({
     db: testDb.client,
@@ -130,7 +131,7 @@ function createHarness(testDb: TestDatabase, initialNow: string) {
     requesterId: MemberId,
     targetHandle: string,
     recipientId: MemberId,
-  ): Promise<void> {
+  ): Promise<string> {
     const req = await friendshipService.sendRequestByHandle(requesterId, targetHandle);
     if (!req.ok) {
       throw new Error(`Friend request failed: ${JSON.stringify(req.error)}`);
@@ -139,6 +140,7 @@ function createHarness(testDb: TestDatabase, initialNow: string) {
     if (!acc.ok) {
       throw new Error(`Friend accept failed: ${JSON.stringify(acc.error)}`);
     }
+    return acc.value.friendship.id;
   }
 
   return {
@@ -665,5 +667,133 @@ describe("runReminderTick & startReminderWorkerLoop (PostgreSQL)", () => {
 
     // Calling stop() again is idempotent
     await loop.stop();
+  });
+
+  it("excludes unfriended Members for both AllFriends and SelectedFriends and skips unverified SelectedFriends invitees", async () => {
+    const harness = createHarness(testDb, "2026-06-10T10:00:00.000Z");
+
+    const host = await harness.signupMember({
+      email: "host@example.com",
+      handle: "host_unfriend",
+      displayName: "Host Unfriend",
+      timezone: "UTC",
+      verify: true,
+    });
+    const keptFriend = await harness.signupMember({
+      email: "kept@example.com",
+      handle: "kept_friend",
+      displayName: "Kept Friend",
+      verify: true,
+    });
+    const unfriendedMember = await harness.signupMember({
+      email: "former@example.com",
+      handle: "former_friend",
+      displayName: "Former Friend",
+      verify: true,
+    });
+    const unverifiedInvitee = await harness.signupMember({
+      email: "unverified@example.com",
+      handle: "unverified_invitee",
+      displayName: "Unverified Invitee",
+      verify: false,
+    });
+
+    await harness.makeFriends(host.member.id, "kept_friend", keptFriend.member.id);
+    const formerFriendshipId = await harness.makeFriends(
+      host.member.id,
+      "former_friend",
+      unfriendedMember.member.id,
+    );
+    await harness.makeFriends(host.member.id, "unverified_invitee", unverifiedInvitee.member.id);
+
+    const allFriendsOccasion = await harness.occasionService.createOccasion(host.member.id, {
+      title: "Open House",
+      recurrence: "one_off",
+      date: "2026-06-15",
+      leadDays: 7,
+      audience: { kind: "all_friends" },
+    });
+    expect(allFriendsOccasion.ok).toBe(true);
+
+    const selectedOccasion = await harness.occasionService.createOccasion(host.member.id, {
+      title: "Small Dinner",
+      recurrence: "one_off",
+      date: "2026-06-15",
+      leadDays: 7,
+      audience: {
+        kind: "selected_friends",
+        inviteeIds: [unfriendedMember.member.id, unverifiedInvitee.member.id],
+      },
+    });
+    expect(selectedOccasion.ok).toBe(true);
+
+    const unfriendResult = await harness.friendshipService.unfriend(
+      host.member.id,
+      formerFriendshipId,
+    );
+    expect(unfriendResult.ok).toBe(true);
+
+    harness.emailSender.clear();
+    const summary = await harness.tick();
+    expect(summary.sent).toBe(1);
+    expect(harness.emailSender.sent.map((m) => m.to)).toEqual(["kept@example.com"]);
+  });
+
+  it("re-evaluates schedule inside claimDispatchInTx so a mid-tick postponement halts remaining dispatches", async () => {
+    const harness = createHarness(testDb, "2026-06-10T10:00:00.000Z");
+
+    const host = await harness.signupMember({
+      email: "host@example.com",
+      handle: "host_race",
+      displayName: "Host Race",
+      timezone: "UTC",
+      verify: true,
+    });
+    const friend1 = await harness.signupMember({
+      email: "first@example.com",
+      handle: "race_first",
+      displayName: "First",
+      verify: true,
+    });
+    const friend2 = await harness.signupMember({
+      email: "second@example.com",
+      handle: "race_second",
+      displayName: "Second",
+      verify: true,
+    });
+
+    await harness.makeFriends(host.member.id, "race_first", friend1.member.id);
+    await harness.makeFriends(host.member.id, "race_second", friend2.member.id);
+
+    const created = await harness.occasionService.createOccasion(host.member.id, {
+      title: "Postponed Mid-Tick",
+      recurrence: "one_off",
+      date: "2026-06-15",
+      leadDays: 7,
+      audience: { kind: "all_friends" },
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const delivered: EmailMessage[] = [];
+    const postponingSender: EmailSender = {
+      async send(message) {
+        delivered.push(message);
+        if (delivered.length === 1) {
+          // Host postpones the Occasion well outside its lead window while the first email is in flight
+          const postponed = await harness.occasionService.updateOccasion(
+            host.member.id,
+            created.value.occasion.id,
+            { date: "2026-09-20" },
+          );
+          expect(postponed.ok).toBe(true);
+        }
+        return ok(undefined);
+      },
+    };
+
+    const summary = await harness.tick(postponingSender);
+    expect(summary.sent).toBe(1);
+    expect(delivered).toHaveLength(1);
   });
 });

@@ -19,7 +19,7 @@ describe("parseEnv", () => {
         s3: undefined,
         rsvpSigningSecret: undefined,
         reminderWorker: {
-          inProcess: false,
+          kind: "disabled",
           pollIntervalSeconds: 60,
         },
       },
@@ -49,22 +49,24 @@ describe("parseEnv", () => {
       REMINDER_WORKER_POLL_INTERVAL_SECONDS: "15",
     });
 
+    const expectedSmtp = {
+      host: "smtp.example.com",
+      port: 465,
+      from: "Alaala <noreply@alaala.local>",
+      secure: true,
+      auth: {
+        user: "mailer",
+        pass: "secret",
+      },
+    };
+
     expect(result).toEqual({
       ok: true,
       value: {
         port: 4123,
         appBaseUrl: "https://alaala.example.com",
         databaseUrl: "postgresql://alaala:alaala@localhost:5432/alaala",
-        smtp: {
-          host: "smtp.example.com",
-          port: 465,
-          from: "Alaala <noreply@alaala.local>",
-          secure: true,
-          auth: {
-            user: "mailer",
-            pass: "secret",
-          },
-        },
+        smtp: expectedSmtp,
         s3: {
           internalEndpoint: "http://minio:9000",
           publicEndpoint: "https://media.alaala.example",
@@ -76,8 +78,10 @@ describe("parseEnv", () => {
         },
         rsvpSigningSecret: VALID_RSVP_SECRET,
         reminderWorker: {
-          inProcess: true,
+          kind: "in_process",
           pollIntervalSeconds: 15,
+          rsvpSigningSecret: VALID_RSVP_SECRET,
+          smtp: expectedSmtp,
         },
       },
     });
@@ -140,6 +144,20 @@ describe("parseEnv", () => {
     expect(parseEnv({ ...base, ...validS3, S3_FORCE_PATH_STYLE: "yes" }).ok).toBe(false);
     expect(parseEnv({ ...base, RSVP_SIGNING_SECRET: "too-short" }).ok).toBe(false);
     expect(parseEnv({ ...base, REMINDER_WORKER_IN_PROCESS: "true" }).ok).toBe(false);
+    expect(
+      parseEnv({
+        ...base,
+        REMINDER_WORKER_IN_PROCESS: "true",
+        RSVP_SIGNING_SECRET: VALID_RSVP_SECRET,
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseEnv({
+        ...base,
+        REMINDER_WORKER_IN_PROCESS: "true",
+        SMTP_HOST: "localhost",
+      }).ok,
+    ).toBe(false);
     expect(parseEnv({ ...base, REMINDER_WORKER_IN_PROCESS: "yes" }).ok).toBe(false);
     expect(parseEnv({ ...base, REMINDER_WORKER_POLL_INTERVAL_SECONDS: "0" }).ok).toBe(false);
     expect(parseEnv({ ...base, REMINDER_WORKER_POLL_INTERVAL_SECONDS: "86401" }).ok).toBe(false);
@@ -148,21 +166,30 @@ describe("parseEnv", () => {
 });
 
 describe("parseWorkerEnv", () => {
-  it("requires RSVP_SIGNING_SECRET and returns typed worker configuration", () => {
+  it("requires both RSVP_SIGNING_SECRET and SMTP_HOST, ignores unrelated S3 vars, and returns typed worker configuration", () => {
     const base = { DATABASE_URL: "postgres://alaala:alaala@localhost:5432/alaala" };
     expect(parseWorkerEnv(base).ok).toBe(false);
+    expect(parseWorkerEnv({ ...base, RSVP_SIGNING_SECRET: VALID_RSVP_SECRET }).ok).toBe(false);
+    expect(parseWorkerEnv({ ...base, SMTP_HOST: "localhost" }).ok).toBe(false);
 
     const parsed = parseWorkerEnv({
       ...base,
+      SMTP_HOST: "localhost",
       RSVP_SIGNING_SECRET: VALID_RSVP_SECRET,
       REMINDER_WORKER_POLL_INTERVAL_SECONDS: "30",
+      S3_BUCKET: "partial-server-only-setting-ignored-by-worker",
     });
     expect(parsed).toEqual({
       ok: true,
       value: {
         appBaseUrl: "http://localhost:3000",
         databaseUrl: "postgres://alaala:alaala@localhost:5432/alaala",
-        smtp: undefined,
+        smtp: {
+          host: "localhost",
+          port: 1025,
+          from: "Alaala <noreply@alaala.local>",
+          secure: false,
+        },
         rsvpSigningSecret: VALID_RSVP_SECRET,
         pollIntervalSeconds: 30,
       },
