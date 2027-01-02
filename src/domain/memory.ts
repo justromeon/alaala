@@ -161,3 +161,122 @@ export function replaceMemory(existing: Memory, input: ReplaceMemoryInput): Repl
     supersededImageKey,
   };
 }
+
+export type VisibleMemory = Omit<Memory, "visibility"> & {
+  readonly visibility: VisibleMemoryState;
+};
+
+export type HiddenMemory = Omit<Memory, "visibility"> & {
+  readonly visibility: HiddenMemoryState;
+};
+
+export type AuthorizedGalleryAccess =
+  | {
+      readonly kind: "owner";
+      readonly ownerId: MemberId;
+    }
+  | {
+      readonly kind: "accepted_friend";
+      readonly ownerId: MemberId;
+      readonly viewerId: MemberId;
+      readonly friendship: AcceptedFriendship;
+    };
+
+export type GalleryAccessError = "NOT_ACCEPTED_FRIEND";
+
+export function authorizeGalleryAccess(
+  friendship: Friendship | undefined,
+  viewerId: MemberId,
+  ownerId: MemberId,
+): Result<AuthorizedGalleryAccess, GalleryAccessError> {
+  if (viewerId === ownerId) {
+    return ok({ kind: "owner", ownerId });
+  }
+
+  if (
+    friendship === undefined ||
+    !isMemberInPair(friendship.pair, viewerId) ||
+    !isMemberInPair(friendship.pair, ownerId)
+  ) {
+    return err("NOT_ACCEPTED_FRIEND");
+  }
+
+  switch (friendship.status) {
+    case "accepted":
+      return ok({ kind: "accepted_friend", ownerId, viewerId, friendship });
+    case "pending":
+    case "declined":
+    case "cancelled":
+      return err("NOT_ACCEPTED_FRIEND");
+  }
+}
+
+export type AuthorizedHiddenMemoriesAccess = {
+  readonly ownerId: MemberId;
+};
+
+export type HiddenMemoriesAccessError = "GALLERY_OWNER_REQUIRED";
+
+export function authorizeHiddenMemoriesAccess(
+  viewerId: MemberId,
+  ownerId: MemberId,
+): Result<AuthorizedHiddenMemoriesAccess, HiddenMemoriesAccessError> {
+  if (viewerId !== ownerId) {
+    return err("GALLERY_OWNER_REQUIRED");
+  }
+
+  return ok({ ownerId });
+}
+
+export type HideMemoryError = "ONLY_RECIPIENT_CAN_HIDE";
+export type UnhideMemoryError = "ONLY_RECIPIENT_CAN_UNHIDE";
+
+export type MemoryVisibilityTransition<T extends VisibleMemory | HiddenMemory> = {
+  readonly memory: T;
+  readonly changed: boolean;
+};
+
+export function hideMemory(
+  memory: Memory,
+  actorId: MemberId,
+  now: UtcTimestamp,
+): Result<MemoryVisibilityTransition<HiddenMemory>, HideMemoryError> {
+  if (memory.recipientId !== actorId) {
+    return err("ONLY_RECIPIENT_CAN_HIDE");
+  }
+
+  switch (memory.visibility.status) {
+    case "hidden":
+      return ok({
+        memory: { ...memory, visibility: memory.visibility },
+        changed: false,
+      });
+    case "visible":
+      return ok({
+        memory: { ...memory, visibility: createHiddenMemoryState(now) },
+        changed: true,
+      });
+  }
+}
+
+export function unhideMemory(
+  memory: Memory,
+  actorId: MemberId,
+): Result<MemoryVisibilityTransition<VisibleMemory>, UnhideMemoryError> {
+  if (memory.recipientId !== actorId) {
+    return err("ONLY_RECIPIENT_CAN_UNHIDE");
+  }
+
+  switch (memory.visibility.status) {
+    case "visible":
+      return ok({
+        memory: { ...memory, visibility: memory.visibility },
+        changed: false,
+      });
+    case "hidden":
+      return ok({
+        memory: { ...memory, visibility: createVisibleMemoryState() },
+        changed: true,
+      });
+  }
+}

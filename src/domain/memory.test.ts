@@ -12,6 +12,8 @@ import {
 } from "./friendship";
 import { createMemberId, type MemberId } from "./member";
 import {
+  authorizeGalleryAccess,
+  authorizeHiddenMemoriesAccess,
   authorizeMemoryAssignment,
   createCaption,
   createHiddenMemoryState,
@@ -19,11 +21,16 @@ import {
   createMemoryId,
   createVisibleMemoryState,
   generateMemoryId,
+  hideMemory,
   MAX_CAPTION_LENGTH,
   parseOptionalCaption,
   replaceMemory,
+  unhideMemory,
   type Caption,
+  type HiddenMemory,
+  type Memory,
   type MemoryId,
+  type VisibleMemory,
 } from "./memory";
 
 function mustMemberId(raw: string): MemberId {
@@ -292,5 +299,250 @@ describe("createMemory and replaceMemory", () => {
       now: T3,
     });
     expect(sameKeyReplace.supersededImageKey).toBeUndefined();
+  });
+});
+
+describe("authorizeGalleryAccess and authorizeHiddenMemoriesAccess", () => {
+  it("allows only the Gallery owner or an Accepted friend to view a Gallery", () => {
+    const pendingRes = createPendingFriendship({
+      id: generateFriendshipId(),
+      requesterId: ALICE_ID,
+      addresseeId: BOB_ID,
+      now: T1,
+    });
+    if (!pendingRes.ok) throw new Error("Expected pending friendship");
+    const pending = pendingRes.value;
+
+    const acceptedRes = acceptFriendship(pending, BOB_ID, T2);
+    if (!acceptedRes.ok) throw new Error("Expected accepted friendship");
+    const accepted = acceptedRes.value;
+
+    const declinedRes = declineFriendship(pending, BOB_ID, T2);
+    if (!declinedRes.ok) throw new Error("Expected declined friendship");
+
+    const cancelledRes = cancelFriendship(pending, ALICE_ID, T2);
+    if (!cancelledRes.ok) throw new Error("Expected cancelled friendship");
+
+    // Owner viewing own Gallery always succeeds regardless of friendship argument
+    expect(authorizeGalleryAccess(undefined, BOB_ID, BOB_ID)).toEqual({
+      ok: true,
+      value: { kind: "owner", ownerId: BOB_ID },
+    });
+
+    // Accepted friend viewing owner's Gallery succeeds in either direction
+    expect(authorizeGalleryAccess(accepted, ALICE_ID, BOB_ID)).toEqual({
+      ok: true,
+      value: { kind: "accepted_friend", ownerId: BOB_ID, viewerId: ALICE_ID, friendship: accepted },
+    });
+    expect(authorizeGalleryAccess(accepted, BOB_ID, ALICE_ID)).toEqual({
+      ok: true,
+      value: { kind: "accepted_friend", ownerId: ALICE_ID, viewerId: BOB_ID, friendship: accepted },
+    });
+
+    // Non-friend, pending, declined, cancelled, or mismatched pair are denied
+    expect(authorizeGalleryAccess(undefined, ALICE_ID, BOB_ID)).toEqual({
+      ok: false,
+      error: "NOT_ACCEPTED_FRIEND",
+    });
+    expect(authorizeGalleryAccess(pending, ALICE_ID, BOB_ID)).toEqual({
+      ok: false,
+      error: "NOT_ACCEPTED_FRIEND",
+    });
+    expect(authorizeGalleryAccess(declinedRes.value, ALICE_ID, BOB_ID)).toEqual({
+      ok: false,
+      error: "NOT_ACCEPTED_FRIEND",
+    });
+    expect(authorizeGalleryAccess(cancelledRes.value, ALICE_ID, BOB_ID)).toEqual({
+      ok: false,
+      error: "NOT_ACCEPTED_FRIEND",
+    });
+    expect(authorizeGalleryAccess(accepted, CHARLIE_ID, BOB_ID)).toEqual({
+      ok: false,
+      error: "NOT_ACCEPTED_FRIEND",
+    });
+  });
+
+  it("restricts hidden Memories access strictly to the Gallery owner", () => {
+    expect(authorizeHiddenMemoriesAccess(BOB_ID, BOB_ID)).toEqual({
+      ok: true,
+      value: { ownerId: BOB_ID },
+    });
+    expect(authorizeHiddenMemoriesAccess(ALICE_ID, BOB_ID)).toEqual({
+      ok: false,
+      error: "GALLERY_OWNER_REQUIRED",
+    });
+  });
+});
+
+describe("hideMemory and unhideMemory", () => {
+  function buildSampleMemory(): Memory {
+    return {
+      id: generateMemoryId(),
+      authorId: ALICE_ID,
+      recipientId: BOB_ID,
+      imageKey: mustImageKey(`memories/${ALICE_ID}/${BOB_ID}/img-1.webp`),
+      caption: mustCaption("Beach day"),
+      visibility: createVisibleMemoryState(),
+      createdAt: T1,
+      updatedAt: T1,
+    };
+  }
+
+  it("allows only the recipient to hide and unhide, preserving updatedAt and idempotence", () => {
+    const initial = buildSampleMemory();
+
+    // Author and third parties cannot hide
+    expect(hideMemory(initial, ALICE_ID, T2)).toEqual({
+      ok: false,
+      error: "ONLY_RECIPIENT_CAN_HIDE",
+    });
+    expect(hideMemory(initial, CHARLIE_ID, T2)).toEqual({
+      ok: false,
+      error: "ONLY_RECIPIENT_CAN_HIDE",
+    });
+
+    // Recipient hides visible Memory -> transitions to hidden without altering updatedAt
+    const hiddenRes = hideMemory(initial, BOB_ID, T2);
+    expect(hiddenRes).toEqual({
+      ok: true,
+      value: {
+        memory: {
+          ...initial,
+          visibility: { status: "hidden", hiddenAt: T2 },
+        },
+        changed: true,
+      },
+    });
+    if (!hiddenRes.ok) throw new Error("Expected hidden result");
+    expectTypeOf(hiddenRes.value.memory).toEqualTypeOf<HiddenMemory>();
+
+    // Hiding an already-hidden Memory is idempotent and preserves original hiddenAt
+    const hiddenAgainRes = hideMemory(hiddenRes.value.memory, BOB_ID, T3);
+    expect(hiddenAgainRes).toEqual({
+      ok: true,
+      value: {
+        memory: {
+          ...initial,
+          visibility: { status: "hidden", hiddenAt: T2 },
+        },
+        changed: false,
+      },
+    });
+
+    // Author and third parties cannot unhide
+    expect(unhideMemory(hiddenRes.value.memory, ALICE_ID)).toEqual({
+      ok: false,
+      error: "ONLY_RECIPIENT_CAN_UNHIDE",
+    });
+    expect(unhideMemory(hiddenRes.value.memory, CHARLIE_ID)).toEqual({
+      ok: false,
+      error: "ONLY_RECIPIENT_CAN_UNHIDE",
+    });
+
+    // Recipient unhides hidden Memory -> transitions back to visible
+    const unhiddenRes = unhideMemory(hiddenRes.value.memory, BOB_ID);
+    expect(unhiddenRes).toEqual({
+      ok: true,
+      value: {
+        memory: initial,
+        changed: true,
+      },
+    });
+    if (!unhiddenRes.ok) throw new Error("Expected unhidden result");
+    expectTypeOf(unhiddenRes.value.memory).toEqualTypeOf<VisibleMemory>();
+
+    // Unhiding an already-visible Memory is idempotent
+    expect(unhideMemory(unhiddenRes.value.memory, BOB_ID)).toEqual({
+      ok: true,
+      value: {
+        memory: initial,
+        changed: false,
+      },
+    });
+
+    expectTypeOf<HiddenMemory>().not.toExtend<VisibleMemory>();
+    expectTypeOf<VisibleMemory>().not.toExtend<HiddenMemory>();
+  });
+
+  it("maintains visibility invariants across arbitrary hide, unhide, and replace event sequences", async () => {
+    const commandArb = fc.oneof(
+      fc.record({
+        type: fc.constant("hide" as const),
+        actor: fc.constantFrom(ALICE_ID, BOB_ID, CHARLIE_ID),
+        at: fc.constantFrom(T2, T3),
+      }),
+      fc.record({
+        type: fc.constant("unhide" as const),
+        actor: fc.constantFrom(ALICE_ID, BOB_ID, CHARLIE_ID),
+      }),
+      fc.record({
+        type: fc.constant("replace" as const),
+        at: fc.constantFrom(T2, T3),
+        caption: fc.constantFrom(undefined, mustCaption("Updated caption")),
+      }),
+    );
+
+    await fc.assert(
+      fc.property(fc.array(commandArb, { minLength: 1, maxLength: 30 }), (commands) => {
+        let current = buildSampleMemory();
+        let expectedHidden = false;
+        let lastAuthorUpdate = current.updatedAt;
+        let replaceCounter = 1;
+
+        for (const cmd of commands) {
+          switch (cmd.type) {
+            case "hide": {
+              const res = hideMemory(current, cmd.actor, cmd.at);
+              if (cmd.actor !== BOB_ID) {
+                expect(res).toEqual({ ok: false, error: "ONLY_RECIPIENT_CAN_HIDE" });
+                break;
+              }
+              expect(res.ok).toBe(true);
+              if (!res.ok) return;
+              expect(res.value.changed).toBe(!expectedHidden);
+              expect(res.value.memory.updatedAt).toBe(lastAuthorUpdate);
+              if (expectedHidden) {
+                expect(res.value.memory.visibility).toEqual(current.visibility);
+              }
+              current = res.value.memory;
+              expectedHidden = true;
+              break;
+            }
+            case "unhide": {
+              const res = unhideMemory(current, cmd.actor);
+              if (cmd.actor !== BOB_ID) {
+                expect(res).toEqual({ ok: false, error: "ONLY_RECIPIENT_CAN_UNHIDE" });
+                break;
+              }
+              expect(res.ok).toBe(true);
+              if (!res.ok) return;
+              expect(res.value.changed).toBe(expectedHidden);
+              expect(res.value.memory.updatedAt).toBe(lastAuthorUpdate);
+              current = res.value.memory;
+              expectedHidden = false;
+              break;
+            }
+            case "replace": {
+              replaceCounter += 1;
+              const nextKey = mustImageKey(
+                `memories/${ALICE_ID}/${BOB_ID}/img-${String(replaceCounter)}.webp`,
+              );
+              const replaced = replaceMemory(current, {
+                imageKey: nextKey,
+                caption: cmd.caption,
+                now: cmd.at,
+              });
+              // Author replacement never alters recipient visibility
+              expect(replaced.memory.visibility).toEqual(current.visibility);
+              current = replaced.memory;
+              lastAuthorUpdate = cmd.at;
+              break;
+            }
+          }
+
+          expect(current.visibility.status).toBe(expectedHidden ? "hidden" : "visible");
+        }
+      }),
+    );
   });
 });
