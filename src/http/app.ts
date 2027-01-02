@@ -7,14 +7,17 @@ import { createMemberAuthService } from "../application/member-auth";
 import { createMemoryService, createMemoryUnfriendCleanupHook } from "../application/memory";
 import { createOccasionService, createOccasionUnfriendCleanupHook } from "../application/occasion";
 import type { Clock, EmailSender, ImageStore } from "../application/ports";
+import { createRsvpService, createRsvpUnfriendCleanupHook } from "../application/rsvp";
 import { normalizeAppBaseUrl } from "../config/env";
 import type { DatabaseClient } from "../infrastructure/db/client";
+import type { RsvpSigningSecret } from "../infrastructure/security/rsvp-token";
 import { createSessionAuth } from "./auth-context";
 import { registerFriendshipRoutes } from "./friendship-routes";
 import { registerGalleryRoutes } from "./gallery-routes";
 import { registerMemberAuthRoutes } from "./member-auth-routes";
 import { registerMemoryRoutes } from "./memory-routes";
 import { registerOccasionRoutes } from "./occasion-routes";
+import { registerRsvpRoutes } from "./rsvp-routes";
 
 const DEFAULT_APP_BASE_URL = "http://localhost:3000";
 
@@ -24,6 +27,7 @@ export type AppAdapters = {
   readonly emailSender: EmailSender;
   readonly imageStore: ImageStore;
   readonly appBaseUrl?: string;
+  readonly rsvpSigningSecret?: RsvpSigningSecret;
   readonly onUnfriendCleanup?: readonly UnfriendCleanupHook[];
   readonly onUnfriendAfterCommitError?: (error: unknown) => void;
   readonly onStorageCleanupError?: (error: unknown) => void;
@@ -149,13 +153,7 @@ function registerHealthRoute(app: OpenAPIHono, adapters: Pick<AppAdapters, "cloc
   });
 }
 
-export function createApp(adapters: AppAdapters): OpenAPIHono {
-  const normalizedBaseUrl = normalizeAppBaseUrl(adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL);
-  if (!normalizedBaseUrl.ok) {
-    throw new Error(`Invalid appBaseUrl: ${adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL}`);
-  }
-  const appBaseUrl = normalizedBaseUrl.value;
-
+function createAppServices(adapters: AppAdapters, appBaseUrl: string) {
   const authService = createMemberAuthService({
     db: adapters.db,
     clock: adapters.clock,
@@ -163,20 +161,13 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     appBaseUrl,
   });
 
-  const memoryUnfriendCleanup = createMemoryUnfriendCleanupHook({
-    imageStore: adapters.imageStore,
-  });
-
-  const occasionUnfriendCleanup = createOccasionUnfriendCleanupHook({
-    clock: adapters.clock,
-  });
-
   const friendshipService = createFriendshipService({
     db: adapters.db,
     clock: adapters.clock,
     onUnfriendCleanup: [
-      memoryUnfriendCleanup,
-      occasionUnfriendCleanup,
+      createMemoryUnfriendCleanupHook({ imageStore: adapters.imageStore }),
+      createOccasionUnfriendCleanupHook({ clock: adapters.clock }),
+      createRsvpUnfriendCleanupHook({ clock: adapters.clock }),
       ...(adapters.onUnfriendCleanup ?? []),
     ],
     ...(adapters.onUnfriendAfterCommitError !== undefined
@@ -204,22 +195,46 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     clock: adapters.clock,
   });
 
-  const sessionAuth = createSessionAuth(authService);
+  const rsvpService = createRsvpService({
+    db: adapters.db,
+    clock: adapters.clock,
+    ...(adapters.rsvpSigningSecret !== undefined
+      ? { rsvpSigningSecret: adapters.rsvpSigningSecret }
+      : {}),
+  });
+
+  return {
+    authService,
+    friendshipService,
+    memoryService,
+    galleryService,
+    occasionService,
+    rsvpService,
+  };
+}
+
+export function createApp(adapters: AppAdapters): OpenAPIHono {
+  const normalizedBaseUrl = normalizeAppBaseUrl(adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL);
+  if (!normalizedBaseUrl.ok) {
+    throw new Error(`Invalid appBaseUrl: ${adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL}`);
+  }
+  const appBaseUrl = normalizedBaseUrl.value;
+
+  const services = createAppServices(adapters, appBaseUrl);
+  const sessionAuth = createSessionAuth(services.authService);
   const app = createConfiguredOpenApiHono();
 
   registerHealthRoute(app, adapters);
 
-  registerMemberAuthRoutes(app, authService, sessionAuth, {
+  registerMemberAuthRoutes(app, services.authService, sessionAuth, {
     cookieSecure: appBaseUrl.startsWith("https://"),
   });
 
-  registerFriendshipRoutes(app, friendshipService, sessionAuth);
-
-  registerMemoryRoutes(app, memoryService, sessionAuth);
-
-  registerGalleryRoutes(app, galleryService, sessionAuth);
-
-  registerOccasionRoutes(app, occasionService, sessionAuth);
+  registerFriendshipRoutes(app, services.friendshipService, sessionAuth);
+  registerMemoryRoutes(app, services.memoryService, sessionAuth);
+  registerGalleryRoutes(app, services.galleryService, sessionAuth);
+  registerOccasionRoutes(app, services.occasionService, sessionAuth);
+  registerRsvpRoutes(app, services.rsvpService, sessionAuth);
 
   app.doc31("/api/openapi.json", {
     openapi: "3.1.0",
