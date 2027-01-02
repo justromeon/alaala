@@ -96,6 +96,26 @@ export const createPlainDate = createBrandedValidator<string, "PlainDate", Plain
   },
 );
 
+function isValidUtcTimestampParts(match: RegExpExecArray): boolean {
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+
+  if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+
+  const offsetToken = match[8];
+  if (offsetToken === undefined || offsetToken === "Z") {
+    return true;
+  }
+
+  return Number(match[9]) <= 23 && Number(match[10]) <= 59;
+}
+
 export const createUtcTimestamp = createBrandedValidator<string, "UtcTimestamp", UtcTimestampError>(
   (input) => {
     const match = UTC_TIMESTAMP_REGEX.exec(input);
@@ -103,24 +123,8 @@ export const createUtcTimestamp = createBrandedValidator<string, "UtcTimestamp",
       return err("INVALID_FORMAT");
     }
 
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    const day = Number(match[3]);
-    const hour = Number(match[4]);
-    const minute = Number(match[5]);
-    const second = Number(match[6]);
-    const offsetToken = match[8];
-
-    if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+    if (!isValidUtcTimestampParts(match)) {
       return err("INVALID_TIMESTAMP");
-    }
-
-    if (offsetToken !== undefined && offsetToken !== "Z") {
-      const offsetHour = Number(match[9]);
-      const offsetMinute = Number(match[10]);
-      if (offsetHour > 23 || offsetMinute > 59) {
-        return err("INVALID_TIMESTAMP");
-      }
     }
 
     const parsedMs = Date.parse(input);

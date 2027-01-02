@@ -66,44 +66,7 @@ const healthRoute = createRoute({
   },
 });
 
-export function createApp(adapters: AppAdapters): OpenAPIHono {
-  const normalizedBaseUrl = normalizeAppBaseUrl(adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL);
-  if (!normalizedBaseUrl.ok) {
-    throw new Error(`Invalid appBaseUrl: ${adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL}`);
-  }
-  const appBaseUrl = normalizedBaseUrl.value;
-
-  const authService = createMemberAuthService({
-    db: adapters.db,
-    clock: adapters.clock,
-    emailSender: adapters.emailSender,
-    appBaseUrl,
-  });
-
-  const memoryUnfriendCleanup = createMemoryUnfriendCleanupHook({
-    imageStore: adapters.imageStore,
-  });
-
-  const friendshipService = createFriendshipService({
-    db: adapters.db,
-    clock: adapters.clock,
-    onUnfriendCleanup: [memoryUnfriendCleanup, ...(adapters.onUnfriendCleanup ?? [])],
-    ...(adapters.onUnfriendAfterCommitError !== undefined
-      ? { onAfterCommitError: adapters.onUnfriendAfterCommitError }
-      : {}),
-  });
-
-  const memoryService = createMemoryService({
-    db: adapters.db,
-    clock: adapters.clock,
-    imageStore: adapters.imageStore,
-    ...(adapters.onStorageCleanupError !== undefined
-      ? { onStorageCleanupError: adapters.onStorageCleanupError }
-      : {}),
-  });
-
-  const sessionAuth = createSessionAuth(authService);
-
+function createConfiguredOpenApiHono(): OpenAPIHono {
   const app = new OpenAPIHono({
     defaultHook: (result, c) => {
       if (!result.success) {
@@ -152,6 +115,10 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
     );
   });
 
+  return app;
+}
+
+function registerHealthRoute(app: OpenAPIHono, adapters: Pick<AppAdapters, "clock" | "db">): void {
   app.openapi(healthRoute, async (c) => {
     const timestamp = adapters.clock.now();
     const dbHealth = await adapters.db.checkConnection();
@@ -176,6 +143,48 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
       200,
     );
   });
+}
+
+export function createApp(adapters: AppAdapters): OpenAPIHono {
+  const normalizedBaseUrl = normalizeAppBaseUrl(adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL);
+  if (!normalizedBaseUrl.ok) {
+    throw new Error(`Invalid appBaseUrl: ${adapters.appBaseUrl ?? DEFAULT_APP_BASE_URL}`);
+  }
+  const appBaseUrl = normalizedBaseUrl.value;
+
+  const authService = createMemberAuthService({
+    db: adapters.db,
+    clock: adapters.clock,
+    emailSender: adapters.emailSender,
+    appBaseUrl,
+  });
+
+  const memoryUnfriendCleanup = createMemoryUnfriendCleanupHook({
+    imageStore: adapters.imageStore,
+  });
+
+  const friendshipService = createFriendshipService({
+    db: adapters.db,
+    clock: adapters.clock,
+    onUnfriendCleanup: [memoryUnfriendCleanup, ...(adapters.onUnfriendCleanup ?? [])],
+    ...(adapters.onUnfriendAfterCommitError !== undefined
+      ? { onAfterCommitError: adapters.onUnfriendAfterCommitError }
+      : {}),
+  });
+
+  const memoryService = createMemoryService({
+    db: adapters.db,
+    clock: adapters.clock,
+    imageStore: adapters.imageStore,
+    ...(adapters.onStorageCleanupError !== undefined
+      ? { onStorageCleanupError: adapters.onStorageCleanupError }
+      : {}),
+  });
+
+  const sessionAuth = createSessionAuth(authService);
+  const app = createConfiguredOpenApiHono();
+
+  registerHealthRoute(app, adapters);
 
   registerMemberAuthRoutes(app, authService, sessionAuth, {
     cookieSecure: appBaseUrl.startsWith("https://"),

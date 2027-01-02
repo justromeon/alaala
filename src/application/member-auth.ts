@@ -20,8 +20,10 @@ import {
   type DisplayNameError,
   type EmailAddress,
   type EmailAddressError,
+  type Handle,
   type HandleError,
   type Member,
+  type PlainPassword,
   type PlainPasswordError,
 } from "../domain/member";
 import type { DatabaseClient } from "../infrastructure/db/client";
@@ -241,470 +243,576 @@ function buildVerificationEmail(
   };
 }
 
-export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService {
-  const appBaseUrl = deps.appBaseUrl;
+type ValidatedSignupInput = {
+  readonly email: EmailAddress;
+  readonly password: PlainPassword;
+  readonly handle: Handle;
+  readonly displayName: DisplayName;
+  readonly timezone: IanaTimezone;
+  readonly birthdate: Birthdate;
+};
 
-  return {
-    async signup(input: SignupInput): Promise<Result<SignupOutput, SignupError>> {
+type ValidatedProfilePatch = {
+  readonly displayName: DisplayName | undefined;
+  readonly birthdate: Birthdate | undefined;
+  readonly timezone: IanaTimezone | undefined;
+};
+
+function collectFieldResult<TValue, TCode, TError>(
+  result: Result<TValue, TCode>,
+  toError: (code: TCode) => TError,
+  errors: TError[],
+): TValue | undefined {
+  if (!result.ok) {
+    errors.push(toError(result.error));
+    return undefined;
+  }
+  return result.value;
+}
+
+function parseSignupInput(
+  input: SignupInput,
+  now: UtcTimestamp,
+): Result<ValidatedSignupInput, SignupError> {
+  const fieldErrors: FieldValidationError[] = [];
+
+  const email = collectFieldResult(
+    createEmailAddress(input.email),
+    (code): FieldValidationError => ({ field: "email", code }),
+    fieldErrors,
+  );
+  const password = collectFieldResult(
+    createPlainPassword(input.password),
+    (code): FieldValidationError => ({ field: "password", code }),
+    fieldErrors,
+  );
+  const handle = collectFieldResult(
+    createHandle(input.handle),
+    (code): FieldValidationError => ({ field: "handle", code }),
+    fieldErrors,
+  );
+  const displayName = collectFieldResult(
+    createDisplayName(input.displayName),
+    (code): FieldValidationError => ({ field: "displayName", code }),
+    fieldErrors,
+  );
+  const timezone = collectFieldResult(
+    createIanaTimezone(input.timezone),
+    (code): FieldValidationError => ({ field: "timezone", code }),
+    fieldErrors,
+  );
+
+  const asOfDate = toPlainDateInTimezone(now, timezone ?? UTC_TIMEZONE);
+  const birthdate = collectFieldResult(
+    createBirthdate(input.birthdate, asOfDate),
+    (code): FieldValidationError => ({ field: "birthdate", code }),
+    fieldErrors,
+  );
+
+  const nonEmptyErrors = fromArray(fieldErrors);
+  if (nonEmptyErrors !== undefined) {
+    return err({
+      kind: "VALIDATION_FAILED",
+      fields: nonEmptyErrors,
+    });
+  }
+
+  if (
+    email === undefined ||
+    password === undefined ||
+    handle === undefined ||
+    displayName === undefined ||
+    timezone === undefined ||
+    birthdate === undefined
+  ) {
+    throw new Error("Validation failed without recording a field error");
+  }
+
+  return ok({ email, password, handle, displayName, timezone, birthdate });
+}
+
+function parseUpdateProfileInput(
+  member: Member,
+  input: UpdateProfileInput,
+  now: UtcTimestamp,
+): Result<ValidatedProfilePatch, UpdateProfileError> {
+  if (
+    input.displayName === undefined &&
+    input.birthdate === undefined &&
+    input.timezone === undefined
+  ) {
+    return err({
+      kind: "VALIDATION_FAILED",
+      fields: [{ field: "body", code: "EMPTY_UPDATE" }],
+    });
+  }
+
+  const fieldErrors: ProfileFieldValidationError[] = [];
+
+  const nextDisplayName =
+    input.displayName === undefined
+      ? undefined
+      : collectFieldResult(
+          createDisplayName(input.displayName),
+          (code): ProfileFieldValidationError => ({ field: "displayName", code }),
+          fieldErrors,
+        );
+
+  const nextTimezone =
+    input.timezone === undefined
+      ? undefined
+      : collectFieldResult(
+          createIanaTimezone(input.timezone),
+          (code): ProfileFieldValidationError => ({ field: "timezone", code }),
+          fieldErrors,
+        );
+
+  let nextBirthdate: Birthdate | undefined;
+  if (input.birthdate !== undefined || nextTimezone !== undefined) {
+    const asOfDate = toPlainDateInTimezone(now, nextTimezone ?? member.timezone);
+    const parsedBirthdate = collectFieldResult(
+      createBirthdate(input.birthdate ?? member.birthdate, asOfDate),
+      (code): ProfileFieldValidationError => ({ field: "birthdate", code }),
+      fieldErrors,
+    );
+    if (input.birthdate !== undefined) {
+      nextBirthdate = parsedBirthdate;
+    }
+  }
+
+  const nonEmptyErrors = fromArray(fieldErrors);
+  if (nonEmptyErrors !== undefined) {
+    return err({
+      kind: "VALIDATION_FAILED",
+      fields: nonEmptyErrors,
+    });
+  }
+
+  return ok({
+    displayName: nextDisplayName,
+    birthdate: nextBirthdate,
+    timezone: nextTimezone,
+  });
+}
+
+type PersistNewMemberParams = {
+  readonly memberId: Member["id"];
+  readonly validated: ValidatedSignupInput;
+  readonly passwordHash: string;
+  readonly sessionToken: OpaqueToken;
+  readonly verificationToken: OpaqueToken;
+  readonly verificationTokenId: string;
+  readonly now: UtcTimestamp;
+};
+
+async function persistNewMemberAccount(
+  db: DatabaseClient,
+  params: PersistNewMemberParams,
+): Promise<
+  Result<
+    void,
+    Extract<SignupError, { readonly kind: "EMAIL_ALREADY_EXISTS" | "HANDLE_ALREADY_EXISTS" }>
+  >
+> {
+  const { email, handle, displayName, birthdate, timezone } = params.validated;
+  const nowDate = new Date(toEpochMs(params.now));
+  const sessionExpiresDate = new Date(toEpochMs(addDurationOrThrow(params.now, SESSION_TTL_MS)));
+  const verificationExpiresDate = new Date(
+    toEpochMs(addDurationOrThrow(params.now, VERIFICATION_TOKEN_TTL_MS)),
+  );
+
+  try {
+    await db.db.transaction(async (tx) => {
+      await tx.insert(members).values({
+        id: params.memberId,
+        email,
+        emailVerifiedAt: null,
+        passwordHash: params.passwordHash,
+        handle,
+        displayName,
+        birthdate,
+        timezone,
+        createdAt: nowDate,
+        updatedAt: nowDate,
+      });
+
+      await tx.insert(sessions).values({
+        id: randomUUID(),
+        memberId: params.memberId,
+        tokenHash: hashOpaqueToken(params.sessionToken),
+        expiresAt: sessionExpiresDate,
+        revokedAt: null,
+        createdAt: nowDate,
+      });
+
+      await tx.insert(emailVerificationTokens).values({
+        id: params.verificationTokenId,
+        memberId: params.memberId,
+        tokenHash: hashOpaqueToken(params.verificationToken),
+        expiresAt: verificationExpiresDate,
+        usedAt: null,
+        createdAt: nowDate,
+      });
+    });
+    return ok(undefined);
+  } catch (cause) {
+    const constraint = extractPgUniqueConstraint(cause);
+    if (constraint === "members_email_unique") {
+      return err({ kind: "EMAIL_ALREADY_EXISTS" });
+    }
+    if (constraint === "members_handle_unique") {
+      return err({ kind: "HANDLE_ALREADY_EXISTS" });
+    }
+    throw cause;
+  }
+}
+
+async function signupMember(
+  deps: MemberAuthDeps,
+  input: SignupInput,
+): Promise<Result<SignupOutput, SignupError>> {
+  const now = deps.clock.now();
+  const validated = parseSignupInput(input, now);
+  if (!validated.ok) {
+    return validated;
+  }
+
+  const { email, password, handle, displayName, timezone, birthdate } = validated.value;
+  const passwordHash = await hashPassword(password);
+  const memberId = generateMemberId();
+  const sessionToken = generateOpaqueToken();
+  const verificationToken = generateOpaqueToken();
+  const verificationTokenId = randomUUID();
+
+  const persisted = await persistNewMemberAccount(deps.db, {
+    memberId,
+    validated: validated.value,
+    passwordHash,
+    sessionToken,
+    verificationToken,
+    verificationTokenId,
+    now,
+  });
+  if (!persisted.ok) {
+    return persisted;
+  }
+
+  const emailDelivery = await deps.emailSender.send(
+    buildVerificationEmail(email, displayName, deps.appBaseUrl, verificationToken),
+  );
+
+  if (!emailDelivery.ok) {
+    await deps.db.db
+      .delete(emailVerificationTokens)
+      .where(eq(emailVerificationTokens.id, verificationTokenId));
+  }
+
+  const member: Member = {
+    id: memberId,
+    emailState: createUnverifiedEmail(email),
+    handle,
+    displayName,
+    birthdate,
+    timezone,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  return ok({
+    member,
+    sessionToken,
+    verificationEmailSent: emailDelivery.ok,
+  });
+}
+
+async function loginMember(
+  deps: MemberAuthDeps,
+  input: LoginInput,
+): Promise<Result<LoginOutput, LoginError>> {
+  const emailResult = createEmailAddress(input.email);
+  if (
+    !emailResult.ok ||
+    input.password.length === 0 ||
+    input.password.length > MAX_PASSWORD_LENGTH
+  ) {
+    await equalizePasswordTiming();
+    return err({ kind: "INVALID_CREDENTIALS" });
+  }
+
+  const rows = await deps.db.db
+    .select()
+    .from(members)
+    .where(eq(members.email, emailResult.value))
+    .limit(1);
+
+  const row = rows[0];
+  if (row === undefined) {
+    await equalizePasswordTiming();
+    return err({ kind: "INVALID_CREDENTIALS" });
+  }
+
+  const storedHash = createPasswordHash(row.passwordHash);
+  if (!storedHash.ok) {
+    throw new Error(`Corrupt password hash for member: ${row.id}`);
+  }
+
+  const passwordMatches = await verifyPassword(storedHash.value, input.password);
+  if (!passwordMatches) {
+    return err({ kind: "INVALID_CREDENTIALS" });
+  }
+
+  const now = deps.clock.now();
+  const sessionToken = generateOpaqueToken();
+  const sessionExpiresAt = addDurationOrThrow(now, SESSION_TTL_MS);
+
+  await deps.db.db.insert(sessions).values({
+    id: randomUUID(),
+    memberId: row.id,
+    tokenHash: hashOpaqueToken(sessionToken),
+    expiresAt: new Date(toEpochMs(sessionExpiresAt)),
+    revokedAt: null,
+    createdAt: new Date(toEpochMs(now)),
+  });
+
+  return ok({
+    member: hydrateMember(row),
+    sessionToken,
+  });
+}
+
+async function logoutMember(deps: MemberAuthDeps, rawSessionToken: string): Promise<void> {
+  if (rawSessionToken.length === 0) {
+    return;
+  }
+
+  const now = deps.clock.now();
+  await deps.db.db
+    .update(sessions)
+    .set({ revokedAt: new Date(toEpochMs(now)) })
+    .where(
+      and(eq(sessions.tokenHash, hashOpaqueToken(rawSessionToken)), isNull(sessions.revokedAt)),
+    );
+}
+
+async function authenticateSession(
+  deps: MemberAuthDeps,
+  rawSessionToken: string,
+): Promise<Member | undefined> {
+  if (rawSessionToken.length === 0) {
+    return undefined;
+  }
+
+  const nowDate = new Date(toEpochMs(deps.clock.now()));
+  const rows = await deps.db.db
+    .select({ member: members })
+    .from(sessions)
+    .innerJoin(members, eq(sessions.memberId, members.id))
+    .where(
+      and(
+        eq(sessions.tokenHash, hashOpaqueToken(rawSessionToken)),
+        isNull(sessions.revokedAt),
+        gt(sessions.expiresAt, nowDate),
+      ),
+    )
+    .limit(1);
+
+  const matched = rows[0];
+  if (matched === undefined) {
+    return undefined;
+  }
+
+  return hydrateMember(matched.member);
+}
+
+async function verifyEmailByToken(
+  deps: MemberAuthDeps,
+  rawToken: string,
+): Promise<Result<Member, VerifyEmailError>> {
+  const trimmedToken = rawToken.trim();
+  if (trimmedToken.length === 0) {
+    return err({ kind: "INVALID_TOKEN" });
+  }
+
+  const now = deps.clock.now();
+  const nowDate = new Date(toEpochMs(now));
+  const tokenHash = hashOpaqueToken(trimmedToken);
+
+  try {
+    return await deps.db.db.transaction(async (tx) => {
+      const tokenRows = await tx
+        .select()
+        .from(emailVerificationTokens)
+        .where(eq(emailVerificationTokens.tokenHash, tokenHash))
+        .limit(1);
+
+      const tokenRow = tokenRows[0];
+      if (tokenRow === undefined) {
+        return err({ kind: "INVALID_TOKEN" });
+      }
+
+      if (tokenRow.usedAt !== null) {
+        return err({ kind: "TOKEN_ALREADY_USED" });
+      }
+
+      if (tokenRow.expiresAt.getTime() <= nowDate.getTime()) {
+        return err({ kind: "TOKEN_EXPIRED" });
+      }
+
+      const memberRows = await tx
+        .select()
+        .from(members)
+        .where(eq(members.id, tokenRow.memberId))
+        .limit(1);
+
+      const memberRow = memberRows[0];
+      if (memberRow === undefined) {
+        return err({ kind: "INVALID_TOKEN" });
+      }
+
+      const member = hydrateMember(memberRow);
+      const verified = markMemberEmailVerified(member, now);
+      if (!verified.ok) {
+        return err({ kind: "ALREADY_VERIFIED" });
+      }
+
+      const updatedMembers = await tx
+        .update(members)
+        .set({ emailVerifiedAt: nowDate, updatedAt: nowDate })
+        .where(and(eq(members.id, member.id), isNull(members.emailVerifiedAt)))
+        .returning();
+
+      const updatedRow = updatedMembers[0];
+      if (updatedRow === undefined) {
+        return err({ kind: "ALREADY_VERIFIED" });
+      }
+
+      const consumed = await tx
+        .update(emailVerificationTokens)
+        .set({ usedAt: nowDate })
+        .where(
+          and(eq(emailVerificationTokens.id, tokenRow.id), isNull(emailVerificationTokens.usedAt)),
+        )
+        .returning({ id: emailVerificationTokens.id });
+
+      if (consumed.length === 0) {
+        throw new TokenAlreadyUsedRollbackError();
+      }
+
+      return ok(hydrateMember(updatedRow));
+    });
+  } catch (cause) {
+    if (cause instanceof TokenAlreadyUsedRollbackError) {
+      return err({ kind: "TOKEN_ALREADY_USED" });
+    }
+    throw cause;
+  }
+}
+
+async function resendVerificationEmail(
+  deps: MemberAuthDeps,
+  member: Member,
+): Promise<Result<void, ResendVerificationError>> {
+  switch (member.emailState.status) {
+    case "verified":
+      return err({ kind: "ALREADY_VERIFIED" });
+    case "unverified": {
       const now = deps.clock.now();
-      const fieldErrors: FieldValidationError[] = [];
-
-      const emailResult = createEmailAddress(input.email);
-      if (!emailResult.ok) {
-        fieldErrors.push({ field: "email", code: emailResult.error });
-      }
-
-      const passwordResult = createPlainPassword(input.password);
-      if (!passwordResult.ok) {
-        fieldErrors.push({ field: "password", code: passwordResult.error });
-      }
-
-      const handleResult = createHandle(input.handle);
-      if (!handleResult.ok) {
-        fieldErrors.push({ field: "handle", code: handleResult.error });
-      }
-
-      const displayNameResult = createDisplayName(input.displayName);
-      if (!displayNameResult.ok) {
-        fieldErrors.push({ field: "displayName", code: displayNameResult.error });
-      }
-
-      const timezoneResult = createIanaTimezone(input.timezone);
-      if (!timezoneResult.ok) {
-        fieldErrors.push({ field: "timezone", code: timezoneResult.error });
-      }
-
-      const referenceTimezone = timezoneResult.ok ? timezoneResult.value : UTC_TIMEZONE;
-      const asOfDate = toPlainDateInTimezone(now, referenceTimezone);
-      const birthdateResult = createBirthdate(input.birthdate, asOfDate);
-      if (!birthdateResult.ok) {
-        fieldErrors.push({ field: "birthdate", code: birthdateResult.error });
-      }
-
-      const nonEmptyErrors = fromArray(fieldErrors);
-      if (
-        nonEmptyErrors !== undefined ||
-        !emailResult.ok ||
-        !passwordResult.ok ||
-        !handleResult.ok ||
-        !displayNameResult.ok ||
-        !timezoneResult.ok ||
-        !birthdateResult.ok
-      ) {
-        if (nonEmptyErrors === undefined) {
-          throw new Error("Validation failed without recording a field error");
-        }
-        return err({
-          kind: "VALIDATION_FAILED",
-          fields: nonEmptyErrors,
-        });
-      }
-
-      const passwordHash = await hashPassword(passwordResult.value);
-      const memberId = generateMemberId();
-      const sessionToken = generateOpaqueToken();
-      const sessionExpiresAt = addDurationOrThrow(now, SESSION_TTL_MS);
       const verificationToken = generateOpaqueToken();
-      const verificationTokenId = randomUUID();
-      const verificationExpiresAt = addDurationOrThrow(now, VERIFICATION_TOKEN_TTL_MS);
+      const tokenId = randomUUID();
+      const expiresAt = addDurationOrThrow(now, VERIFICATION_TOKEN_TTL_MS);
 
-      const nowDate = new Date(toEpochMs(now));
-      const sessionExpiresDate = new Date(toEpochMs(sessionExpiresAt));
-      const verificationExpiresDate = new Date(toEpochMs(verificationExpiresAt));
+      const issued = await deps.db.db.transaction(async (tx) => {
+        const currentRows = await tx
+          .select({ emailVerifiedAt: members.emailVerifiedAt })
+          .from(members)
+          .where(eq(members.id, member.id))
+          .for("update")
+          .limit(1);
 
-      try {
-        await deps.db.db.transaction(async (tx) => {
-          await tx.insert(members).values({
-            id: memberId,
-            email: emailResult.value,
-            emailVerifiedAt: null,
-            passwordHash,
-            handle: handleResult.value,
-            displayName: displayNameResult.value,
-            birthdate: birthdateResult.value,
-            timezone: timezoneResult.value,
-            createdAt: nowDate,
-            updatedAt: nowDate,
-          });
+        const current = currentRows[0];
+        if (current?.emailVerifiedAt !== null) {
+          return false;
+        }
 
-          await tx.insert(sessions).values({
-            id: randomUUID(),
-            memberId,
-            tokenHash: hashOpaqueToken(sessionToken),
-            expiresAt: sessionExpiresDate,
-            revokedAt: null,
-            createdAt: nowDate,
-          });
-
-          await tx.insert(emailVerificationTokens).values({
-            id: verificationTokenId,
-            memberId,
-            tokenHash: hashOpaqueToken(verificationToken),
-            expiresAt: verificationExpiresDate,
-            usedAt: null,
-            createdAt: nowDate,
-          });
+        await tx.insert(emailVerificationTokens).values({
+          id: tokenId,
+          memberId: member.id,
+          tokenHash: hashOpaqueToken(verificationToken),
+          expiresAt: new Date(toEpochMs(expiresAt)),
+          usedAt: null,
+          createdAt: new Date(toEpochMs(now)),
         });
-      } catch (cause) {
-        const constraint = extractPgUniqueConstraint(cause);
-        if (constraint === "members_email_unique") {
-          return err({ kind: "EMAIL_ALREADY_EXISTS" });
-        }
-        if (constraint === "members_handle_unique") {
-          return err({ kind: "HANDLE_ALREADY_EXISTS" });
-        }
-        throw cause;
+
+        return true;
+      });
+
+      if (!issued) {
+        return err({ kind: "ALREADY_VERIFIED" });
       }
 
-      const emailDelivery = await deps.emailSender.send(
+      const delivery = await deps.emailSender.send(
         buildVerificationEmail(
-          emailResult.value,
-          displayNameResult.value,
-          appBaseUrl,
+          member.emailState.email,
+          member.displayName,
+          deps.appBaseUrl,
           verificationToken,
         ),
       );
 
-      if (!emailDelivery.ok) {
+      if (!delivery.ok) {
         await deps.db.db
           .delete(emailVerificationTokens)
-          .where(eq(emailVerificationTokens.id, verificationTokenId));
-      }
-
-      const member: Member = {
-        id: memberId,
-        emailState: createUnverifiedEmail(emailResult.value),
-        handle: handleResult.value,
-        displayName: displayNameResult.value,
-        birthdate: birthdateResult.value,
-        timezone: timezoneResult.value,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      return ok({
-        member,
-        sessionToken,
-        verificationEmailSent: emailDelivery.ok,
-      });
-    },
-
-    async login(input: LoginInput): Promise<Result<LoginOutput, LoginError>> {
-      const emailResult = createEmailAddress(input.email);
-      if (
-        !emailResult.ok ||
-        input.password.length === 0 ||
-        input.password.length > MAX_PASSWORD_LENGTH
-      ) {
-        await equalizePasswordTiming();
-        return err({ kind: "INVALID_CREDENTIALS" });
-      }
-
-      const rows = await deps.db.db
-        .select()
-        .from(members)
-        .where(eq(members.email, emailResult.value))
-        .limit(1);
-
-      const row = rows[0];
-      if (row === undefined) {
-        await equalizePasswordTiming();
-        return err({ kind: "INVALID_CREDENTIALS" });
-      }
-
-      const storedHash = createPasswordHash(row.passwordHash);
-      if (!storedHash.ok) {
-        throw new Error(`Corrupt password hash for member: ${row.id}`);
-      }
-
-      const passwordMatches = await verifyPassword(storedHash.value, input.password);
-      if (!passwordMatches) {
-        return err({ kind: "INVALID_CREDENTIALS" });
-      }
-
-      const now = deps.clock.now();
-      const sessionToken = generateOpaqueToken();
-      const sessionExpiresAt = addDurationOrThrow(now, SESSION_TTL_MS);
-
-      await deps.db.db.insert(sessions).values({
-        id: randomUUID(),
-        memberId: row.id,
-        tokenHash: hashOpaqueToken(sessionToken),
-        expiresAt: new Date(toEpochMs(sessionExpiresAt)),
-        revokedAt: null,
-        createdAt: new Date(toEpochMs(now)),
-      });
-
-      return ok({
-        member: hydrateMember(row),
-        sessionToken,
-      });
-    },
-
-    async logout(rawSessionToken: string): Promise<void> {
-      if (rawSessionToken.length === 0) {
-        return;
-      }
-
-      const now = deps.clock.now();
-      await deps.db.db
-        .update(sessions)
-        .set({ revokedAt: new Date(toEpochMs(now)) })
-        .where(
-          and(eq(sessions.tokenHash, hashOpaqueToken(rawSessionToken)), isNull(sessions.revokedAt)),
-        );
-    },
-
-    async authenticateSession(rawSessionToken: string): Promise<Member | undefined> {
-      if (rawSessionToken.length === 0) {
-        return undefined;
-      }
-
-      const nowDate = new Date(toEpochMs(deps.clock.now()));
-      const rows = await deps.db.db
-        .select({ member: members })
-        .from(sessions)
-        .innerJoin(members, eq(sessions.memberId, members.id))
-        .where(
-          and(
-            eq(sessions.tokenHash, hashOpaqueToken(rawSessionToken)),
-            isNull(sessions.revokedAt),
-            gt(sessions.expiresAt, nowDate),
-          ),
-        )
-        .limit(1);
-
-      const matched = rows[0];
-      if (matched === undefined) {
-        return undefined;
-      }
-
-      return hydrateMember(matched.member);
-    },
-
-    async verifyEmailByToken(rawToken: string): Promise<Result<Member, VerifyEmailError>> {
-      const trimmedToken = rawToken.trim();
-      if (trimmedToken.length === 0) {
-        return err({ kind: "INVALID_TOKEN" });
-      }
-
-      const now = deps.clock.now();
-      const nowDate = new Date(toEpochMs(now));
-      const tokenHash = hashOpaqueToken(trimmedToken);
-
-      try {
-        return await deps.db.db.transaction(async (tx) => {
-          const tokenRows = await tx
-            .select()
-            .from(emailVerificationTokens)
-            .where(eq(emailVerificationTokens.tokenHash, tokenHash))
-            .limit(1);
-
-          const tokenRow = tokenRows[0];
-          if (tokenRow === undefined) {
-            return err({ kind: "INVALID_TOKEN" });
-          }
-
-          if (tokenRow.usedAt !== null) {
-            return err({ kind: "TOKEN_ALREADY_USED" });
-          }
-
-          if (tokenRow.expiresAt.getTime() <= nowDate.getTime()) {
-            return err({ kind: "TOKEN_EXPIRED" });
-          }
-
-          const memberRows = await tx
-            .select()
-            .from(members)
-            .where(eq(members.id, tokenRow.memberId))
-            .limit(1);
-
-          const memberRow = memberRows[0];
-          if (memberRow === undefined) {
-            return err({ kind: "INVALID_TOKEN" });
-          }
-
-          const member = hydrateMember(memberRow);
-          const verified = markMemberEmailVerified(member, now);
-          if (!verified.ok) {
-            return err({ kind: "ALREADY_VERIFIED" });
-          }
-
-          const updatedMembers = await tx
-            .update(members)
-            .set({ emailVerifiedAt: nowDate, updatedAt: nowDate })
-            .where(and(eq(members.id, member.id), isNull(members.emailVerifiedAt)))
-            .returning();
-
-          const updatedRow = updatedMembers[0];
-          if (updatedRow === undefined) {
-            return err({ kind: "ALREADY_VERIFIED" });
-          }
-
-          const consumed = await tx
-            .update(emailVerificationTokens)
-            .set({ usedAt: nowDate })
-            .where(
-              and(
-                eq(emailVerificationTokens.id, tokenRow.id),
-                isNull(emailVerificationTokens.usedAt),
-              ),
-            )
-            .returning({ id: emailVerificationTokens.id });
-
-          if (consumed.length === 0) {
-            throw new TokenAlreadyUsedRollbackError();
-          }
-
-          return ok(hydrateMember(updatedRow));
-        });
-      } catch (cause) {
-        if (cause instanceof TokenAlreadyUsedRollbackError) {
-          return err({ kind: "TOKEN_ALREADY_USED" });
-        }
-        throw cause;
-      }
-    },
-
-    async resendVerificationEmail(member: Member): Promise<Result<void, ResendVerificationError>> {
-      switch (member.emailState.status) {
-        case "verified":
-          return err({ kind: "ALREADY_VERIFIED" });
-        case "unverified": {
-          const now = deps.clock.now();
-          const verificationToken = generateOpaqueToken();
-          const tokenId = randomUUID();
-          const expiresAt = addDurationOrThrow(now, VERIFICATION_TOKEN_TTL_MS);
-
-          const issued = await deps.db.db.transaction(async (tx) => {
-            const currentRows = await tx
-              .select({ emailVerifiedAt: members.emailVerifiedAt })
-              .from(members)
-              .where(eq(members.id, member.id))
-              .for("update")
-              .limit(1);
-
-            const current = currentRows[0];
-            if (current?.emailVerifiedAt !== null) {
-              return false;
-            }
-
-            await tx.insert(emailVerificationTokens).values({
-              id: tokenId,
-              memberId: member.id,
-              tokenHash: hashOpaqueToken(verificationToken),
-              expiresAt: new Date(toEpochMs(expiresAt)),
-              usedAt: null,
-              createdAt: new Date(toEpochMs(now)),
-            });
-
-            return true;
-          });
-
-          if (!issued) {
-            return err({ kind: "ALREADY_VERIFIED" });
-          }
-
-          const delivery = await deps.emailSender.send(
-            buildVerificationEmail(
-              member.emailState.email,
-              member.displayName,
-              appBaseUrl,
-              verificationToken,
-            ),
-          );
-
-          if (!delivery.ok) {
-            await deps.db.db
-              .delete(emailVerificationTokens)
-              .where(eq(emailVerificationTokens.id, tokenId));
-            return err({
-              kind: "EMAIL_DELIVERY_FAILED",
-              message: delivery.error.message,
-            });
-          }
-
-          return ok(undefined);
-        }
-      }
-    },
-
-    async updateProfile(
-      member: Member,
-      input: UpdateProfileInput,
-    ): Promise<Result<Member, UpdateProfileError>> {
-      if (
-        input.displayName === undefined &&
-        input.birthdate === undefined &&
-        input.timezone === undefined
-      ) {
+          .where(eq(emailVerificationTokens.id, tokenId));
         return err({
-          kind: "VALIDATION_FAILED",
-          fields: [{ field: "body", code: "EMPTY_UPDATE" }],
+          kind: "EMAIL_DELIVERY_FAILED",
+          message: delivery.error.message,
         });
       }
 
-      const now = deps.clock.now();
-      const fieldErrors: ProfileFieldValidationError[] = [];
+      return ok(undefined);
+    }
+  }
+}
 
-      let nextDisplayName: DisplayName | undefined;
-      if (input.displayName !== undefined) {
-        const parsed = createDisplayName(input.displayName);
-        if (!parsed.ok) {
-          fieldErrors.push({ field: "displayName", code: parsed.error });
-        } else {
-          nextDisplayName = parsed.value;
-        }
-      }
+async function updateMemberProfile(
+  deps: MemberAuthDeps,
+  member: Member,
+  input: UpdateProfileInput,
+): Promise<Result<Member, UpdateProfileError>> {
+  const now = deps.clock.now();
+  const validated = parseUpdateProfileInput(member, input, now);
+  if (!validated.ok) {
+    return validated;
+  }
 
-      let nextTimezone: IanaTimezone | undefined;
-      if (input.timezone !== undefined) {
-        const parsed = createIanaTimezone(input.timezone);
-        if (!parsed.ok) {
-          fieldErrors.push({ field: "timezone", code: parsed.error });
-        } else {
-          nextTimezone = parsed.value;
-        }
-      }
+  const { displayName, birthdate, timezone } = validated.value;
+  const updatedRows = await deps.db.db
+    .update(members)
+    .set({
+      ...(displayName !== undefined ? { displayName } : {}),
+      ...(birthdate !== undefined ? { birthdate } : {}),
+      ...(timezone !== undefined ? { timezone } : {}),
+      updatedAt: new Date(toEpochMs(now)),
+    })
+    .where(eq(members.id, member.id))
+    .returning();
 
-      let nextBirthdate: Birthdate | undefined;
-      if (input.birthdate !== undefined || nextTimezone !== undefined) {
-        const effectiveTimezone = nextTimezone ?? member.timezone;
-        const asOfDate = toPlainDateInTimezone(now, effectiveTimezone);
-        const birthdateCandidate = input.birthdate ?? member.birthdate;
-        const parsed = createBirthdate(birthdateCandidate, asOfDate);
-        if (!parsed.ok) {
-          fieldErrors.push({ field: "birthdate", code: parsed.error });
-        } else if (input.birthdate !== undefined) {
-          nextBirthdate = parsed.value;
-        }
-      }
+  const updatedRow = updatedRows[0];
+  if (updatedRow === undefined) {
+    return err({ kind: "MEMBER_NOT_FOUND" });
+  }
 
-      const nonEmptyErrors = fromArray(fieldErrors);
-      if (nonEmptyErrors !== undefined) {
-        return err({
-          kind: "VALIDATION_FAILED",
-          fields: nonEmptyErrors,
-        });
-      }
+  return ok(hydrateMember(updatedRow));
+}
 
-      const updatedRows = await deps.db.db
-        .update(members)
-        .set({
-          ...(nextDisplayName !== undefined ? { displayName: nextDisplayName } : {}),
-          ...(nextBirthdate !== undefined ? { birthdate: nextBirthdate } : {}),
-          ...(nextTimezone !== undefined ? { timezone: nextTimezone } : {}),
-          updatedAt: new Date(toEpochMs(now)),
-        })
-        .where(eq(members.id, member.id))
-        .returning();
-
-      const updatedRow = updatedRows[0];
-      if (updatedRow === undefined) {
-        return err({ kind: "MEMBER_NOT_FOUND" });
-      }
-
-      return ok(hydrateMember(updatedRow));
-    },
+export function createMemberAuthService(deps: MemberAuthDeps): MemberAuthService {
+  return {
+    signup: (input) => signupMember(deps, input),
+    login: (input) => loginMember(deps, input),
+    logout: (rawSessionToken) => logoutMember(deps, rawSessionToken),
+    authenticateSession: (rawSessionToken) => authenticateSession(deps, rawSessionToken),
+    verifyEmailByToken: (rawToken) => verifyEmailByToken(deps, rawToken),
+    resendVerificationEmail: (member) => resendVerificationEmail(deps, member),
+    updateProfile: (member, input) => updateMemberProfile(deps, member, input),
   };
 }

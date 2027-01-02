@@ -1,6 +1,6 @@
 # Coding Standards
 
-Mechanical rules (strict null checks, unchecked index access, exhaustive `switch`, banning `any`, `as`, `!`, `enum`, and implicit boolean coercions) are enforced by [tsconfig.json](./tsconfig.json) and [eslint.config.mjs](./eslint.config.mjs) via `pnpm check`. This document covers **design and modelling judgement calls** for code authors and `/code-review`.
+Mechanical rules (strict null checks, unchecked index access, exhaustive `switch`, banning `any`, `as`, `!`, `enum`, implicit boolean coercions, and nesting/complexity/function-size guardrails) are enforced by [tsconfig.json](./tsconfig.json) and [eslint.config.mjs](./eslint.config.mjs) via `pnpm check`. This document covers **design and modelling judgement calls** for code authors and `/code-review`.
 
 For full Before/After TypeScript examples of each rule, see [docs/designing-with-types.md](./docs/designing-with-types.md).
 
@@ -76,3 +76,10 @@ For full Before/After TypeScript examples of each rule, see [docs/designing-with
 - **Single seam for stateful I/O clients**: Construct database pools and other stateful driver handles through one infrastructure factory (such as `createDatabaseClient`) so lifecycle invariants live in one place.
 - **Handle background errors and drain on shutdown**: Attach `'error'` listeners to Node `EventEmitter` resources (such as `pg.Pool`) to route idle disconnects to logging or an injected handler, and make `close()`/`teardown()` idempotent while waiting until underlying sockets finish closing before resolving.
 - **Exercise concurrent teardown**: Test stateful harnesses and client lifecycles with multiple concurrent connections so async close/teardown races surface deterministically instead of passing single-connection happy paths by coincidence.
+
+## 13. Control Flow & Internal Decomposition
+
+- **Flat control flow**: Prefer guard clauses and early returns so the primary path stays at the top indentation level.
+- **Top-level module-private functions over inline factory bodies**: In service factories (`create*Service`), adapters (`create*Store`), and route registrars (`register*Routes`), define use cases and handlers as top-level module-private functions and wire them in a concise factory or registrar. This keeps bodies flat and scannable while preserving a small public module interface.
+- **Cohesive internal seams, never shallow pass-throughs**: Split multi-phase routines along meaningful conceptual steps (input validation, database transaction, error mapping, response serialization) into unexported helpers with honest names. Keep helpers private to the module unless another module genuinely shares that seam — preserve deep modules rather than fragmenting logic into tiny pass-through wrappers or extra exported files to satisfy lint limits.
+- **Thin `switch` dispatch**: Extract multi-step branch logic into named helpers so exhaustive `switch` statements stay readable as dispatch tables.

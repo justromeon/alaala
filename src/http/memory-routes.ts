@@ -202,14 +202,59 @@ function isMultipartContentType(headerValue: string | undefined): boolean {
   return essence === "multipart/form-data";
 }
 
-export function registerMemoryRoutes(
+type ParsedPutMemoryForm =
+  | { readonly ok: true; readonly imageBytes: Uint8Array; readonly rawCaption: string | undefined }
+  | {
+      readonly ok: false;
+      readonly body: ReturnType<typeof apiErrorBody> | ReturnType<typeof validationErrorBody>;
+    };
+
+async function parsePutMemoryFormData(
+  contentType: string | undefined,
+  readFormData: () => Promise<FormData>,
+): Promise<ParsedPutMemoryForm> {
+  if (!isMultipartContentType(contentType)) {
+    return {
+      ok: false,
+      body: apiErrorBody("INVALID_MULTIPART", "Request must use multipart/form-data."),
+    };
+  }
+
+  let formData: FormData;
+  try {
+    formData = await readFormData();
+  } catch {
+    return {
+      ok: false,
+      body: apiErrorBody("INVALID_MULTIPART", "Request body must be valid multipart/form-data."),
+    };
+  }
+
+  const rawImage = formData.get("image");
+  if (rawImage === null) {
+    return { ok: false, body: validationErrorBody([{ field: "image", code: "REQUIRED" }]) };
+  }
+  if (typeof rawImage === "string") {
+    return { ok: false, body: validationErrorBody([{ field: "image", code: "INVALID_FILE" }]) };
+  }
+
+  const rawCaptionEntry = formData.get("caption");
+  if (rawCaptionEntry !== null && typeof rawCaptionEntry !== "string") {
+    return { ok: false, body: validationErrorBody([{ field: "caption", code: "INVALID_INPUT" }]) };
+  }
+
+  return {
+    ok: true,
+    imageBytes: new Uint8Array(await rawImage.arrayBuffer()),
+    rawCaption: rawCaptionEntry ?? undefined,
+  };
+}
+
+function registerPutMemoryRoute(
   app: OpenAPIHono,
   memoryService: MemoryService,
   sessionAuth: SessionAuth,
 ): void {
-  app.use("/api/friendships/:friendId/memory", sessionAuth.requireAuthMiddleware);
-  app.use("/api/memories/*", sessionAuth.requireAuthMiddleware);
-
   app.openapi(putMemoryRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -217,48 +262,18 @@ export function registerMemoryRoutes(
     }
 
     const { friendId } = c.req.valid("param");
-
-    if (!isMultipartContentType(c.req.header("content-type"))) {
-      return c.json(
-        apiErrorBody("INVALID_MULTIPART", "Request must use multipart/form-data."),
-        400,
-      );
+    const parsedForm = await parsePutMemoryFormData(c.req.header("content-type"), () =>
+      c.req.formData(),
+    );
+    if (!parsedForm.ok) {
+      return c.json(parsedForm.body, 400);
     }
-
-    let formData: FormData;
-    try {
-      formData = await c.req.formData();
-    } catch {
-      return c.json(
-        apiErrorBody("INVALID_MULTIPART", "Request body must be valid multipart/form-data."),
-        400,
-      );
-    }
-
-    const rawImage = formData.get("image");
-    if (rawImage === null) {
-      return c.json(validationErrorBody([{ field: "image", code: "REQUIRED" }]), 400);
-    }
-    if (typeof rawImage === "string") {
-      return c.json(validationErrorBody([{ field: "image", code: "INVALID_FILE" }]), 400);
-    }
-
-    const rawCaptionEntry = formData.get("caption");
-    let rawCaption: string | undefined;
-    if (rawCaptionEntry !== null) {
-      if (typeof rawCaptionEntry !== "string") {
-        return c.json(validationErrorBody([{ field: "caption", code: "INVALID_INPUT" }]), 400);
-      }
-      rawCaption = rawCaptionEntry;
-    }
-
-    const imageBytes = new Uint8Array(await rawImage.arrayBuffer());
 
     const result = await memoryService.assignOrReplaceMemory({
       actorId: actor.id,
       rawRecipientId: friendId,
-      rawCaption,
-      imageBytes,
+      rawCaption: parsedForm.rawCaption,
+      imageBytes: parsedForm.imageBytes,
     });
 
     if (!result.ok) {
@@ -306,7 +321,13 @@ export function registerMemoryRoutes(
       status,
     );
   });
+}
 
+function registerDeleteMemoryRoute(
+  app: OpenAPIHono,
+  memoryService: MemoryService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(deleteMemoryRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -334,7 +355,13 @@ export function registerMemoryRoutes(
       200,
     );
   });
+}
 
+function registerListAuthoredMemoriesRoute(
+  app: OpenAPIHono,
+  memoryService: MemoryService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(listAuthoredMemoriesRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -356,4 +383,17 @@ export function registerMemoryRoutes(
       200,
     );
   });
+}
+
+export function registerMemoryRoutes(
+  app: OpenAPIHono,
+  memoryService: MemoryService,
+  sessionAuth: SessionAuth,
+): void {
+  app.use("/api/friendships/:friendId/memory", sessionAuth.requireAuthMiddleware);
+  app.use("/api/memories/*", sessionAuth.requireAuthMiddleware);
+
+  registerPutMemoryRoute(app, memoryService, sessionAuth);
+  registerDeleteMemoryRoute(app, memoryService, sessionAuth);
+  registerListAuthoredMemoriesRoute(app, memoryService, sessionAuth);
 }

@@ -397,15 +397,11 @@ function serializeCancelledFriendship(
   };
 }
 
-export function registerFriendshipRoutes(
+function registerLookupByHandleRoute(
   app: OpenAPIHono,
   friendshipService: FriendshipService,
   sessionAuth: SessionAuth,
 ): void {
-  app.use("/api/members/by-handle/*", sessionAuth.requireAuthMiddleware);
-  app.use("/api/friendships", sessionAuth.requireAuthMiddleware);
-  app.use("/api/friendships/*", sessionAuth.requireAuthMiddleware);
-
   app.openapi(lookupByHandleRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -431,7 +427,13 @@ export function registerFriendshipRoutes(
       200,
     );
   });
+}
 
+function registerSendFriendshipRequestRoute(
+  app: OpenAPIHono,
+  friendshipService: FriendshipService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(sendFriendshipRequestRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -486,7 +488,13 @@ export function registerFriendshipRoutes(
       201,
     );
   });
+}
 
+function registerListFriendshipsRoute(
+  app: OpenAPIHono,
+  friendshipService: FriendshipService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(listFriendshipsRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -503,7 +511,13 @@ export function registerFriendshipRoutes(
       200,
     );
   });
+}
 
+function registerAcceptFriendshipRoute(
+  app: OpenAPIHono,
+  friendshipService: FriendshipService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(acceptFriendshipRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -550,7 +564,13 @@ export function registerFriendshipRoutes(
       200,
     );
   });
+}
 
+function registerDeclineFriendshipRoute(
+  app: OpenAPIHono,
+  friendshipService: FriendshipService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(declineFriendshipRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -597,7 +617,13 @@ export function registerFriendshipRoutes(
       200,
     );
   });
+}
 
+function registerCancelFriendshipRoute(
+  app: OpenAPIHono,
+  friendshipService: FriendshipService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(cancelFriendshipRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -644,7 +670,13 @@ export function registerFriendshipRoutes(
       200,
     );
   });
+}
 
+function registerUnfriendRoute(
+  app: OpenAPIHono,
+  friendshipService: FriendshipService,
+  sessionAuth: SessionAuth,
+): void {
   app.openapi(unfriendRoute, async (c) => {
     const actor = sessionAuth.getAuthenticatedMember(c);
     if (actor === undefined) {
@@ -679,4 +711,22 @@ export function registerFriendshipRoutes(
       200,
     );
   });
+}
+
+export function registerFriendshipRoutes(
+  app: OpenAPIHono,
+  friendshipService: FriendshipService,
+  sessionAuth: SessionAuth,
+): void {
+  app.use("/api/members/by-handle/*", sessionAuth.requireAuthMiddleware);
+  app.use("/api/friendships", sessionAuth.requireAuthMiddleware);
+  app.use("/api/friendships/*", sessionAuth.requireAuthMiddleware);
+
+  registerLookupByHandleRoute(app, friendshipService, sessionAuth);
+  registerSendFriendshipRequestRoute(app, friendshipService, sessionAuth);
+  registerListFriendshipsRoute(app, friendshipService, sessionAuth);
+  registerAcceptFriendshipRoute(app, friendshipService, sessionAuth);
+  registerDeclineFriendshipRoute(app, friendshipService, sessionAuth);
+  registerCancelFriendshipRoute(app, friendshipService, sessionAuth);
+  registerUnfriendRoute(app, friendshipService, sessionAuth);
 }
