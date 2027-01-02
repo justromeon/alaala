@@ -2,6 +2,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { Scalar } from "@scalar/hono-api-reference";
 import { HTTPException } from "hono/http-exception";
 import { createFriendshipService, type UnfriendCleanupHook } from "../application/friendship";
+import { createGalleryService } from "../application/gallery";
 import { createMemberAuthService } from "../application/member-auth";
 import { createMemoryService, createMemoryUnfriendCleanupHook } from "../application/memory";
 import type { Clock, EmailSender, ImageStore } from "../application/ports";
@@ -9,6 +10,7 @@ import { normalizeAppBaseUrl } from "../config/env";
 import type { DatabaseClient } from "../infrastructure/db/client";
 import { createSessionAuth } from "./auth-context";
 import { registerFriendshipRoutes } from "./friendship-routes";
+import { registerGalleryRoutes } from "./gallery-routes";
 import { registerMemberAuthRoutes } from "./member-auth-routes";
 import { registerMemoryRoutes } from "./memory-routes";
 
@@ -181,6 +183,12 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
       : {}),
   });
 
+  const galleryService = createGalleryService({
+    db: adapters.db,
+    clock: adapters.clock,
+    imageStore: adapters.imageStore,
+  });
+
   const sessionAuth = createSessionAuth(authService);
   const app = createConfiguredOpenApiHono();
 
@@ -193,6 +201,8 @@ export function createApp(adapters: AppAdapters): OpenAPIHono {
   registerFriendshipRoutes(app, friendshipService, sessionAuth);
 
   registerMemoryRoutes(app, memoryService, sessionAuth);
+
+  registerGalleryRoutes(app, galleryService, sessionAuth);
 
   app.doc31("/api/openapi.json", {
     openapi: "3.1.0",

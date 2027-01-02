@@ -127,7 +127,7 @@ function dateToUtcTimestamp(date: Date, columnName: string): UtcTimestamp {
   return parsed.value;
 }
 
-function hydrateMemory(row: MemoryRow): Memory {
+export function hydrateMemory(row: MemoryRow): Memory {
   const id = createMemoryId(row.id);
   const authorId = createMemberId(row.authorId);
   const recipientId = createMemberId(row.recipientId);
@@ -172,7 +172,7 @@ function mapMemoryAuthorizationError(error: MemoryAuthorizationError): Authoriza
   }
 }
 
-function mapPresignError(error: ImageStoreError): {
+export function mapPresignError(error: ImageStoreError): {
   readonly kind: "STORAGE_UNAVAILABLE";
   readonly message: string;
 } {
