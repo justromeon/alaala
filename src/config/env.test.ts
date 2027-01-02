@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { parseEnv, parsePostgresUrl } from "./env";
+import { parseEnv, parsePostgresUrl, parseWorkerEnv } from "./env";
+
+const VALID_RSVP_SECRET = "alaala-local-dev-rsvp-signing-secret-0123456789";
 
 describe("parseEnv", () => {
-  it("parses valid environment variables with sensible defaults for PORT and APP_BASE_URL", () => {
+  it("parses valid environment variables with sensible defaults for PORT, APP_BASE_URL, and reminderWorker", () => {
     const result = parseEnv({
       DATABASE_URL: "postgres://alaala:alaala@localhost:5432/alaala",
     });
@@ -15,11 +17,16 @@ describe("parseEnv", () => {
         databaseUrl: "postgres://alaala:alaala@localhost:5432/alaala",
         smtp: undefined,
         s3: undefined,
+        rsvpSigningSecret: undefined,
+        reminderWorker: {
+          kind: "disabled",
+          pollIntervalSeconds: 60,
+        },
       },
     });
   });
 
-  it("parses explicit PORT, canonicalizes uppercase APP_BASE_URL, postgresql:// URLs, SMTP auth config, and split S3 endpoints", () => {
+  it("parses explicit PORT, canonicalizes uppercase APP_BASE_URL, postgresql:// URLs, SMTP auth config, split S3 endpoints, and reminder worker settings", () => {
     const result = parseEnv({
       PORT: "4123",
       APP_BASE_URL: "HTTPS://Alaala.Example.com///",
@@ -37,7 +44,21 @@ describe("parseEnv", () => {
       S3_ACCESS_KEY_ID: "alaala",
       S3_SECRET_ACCESS_KEY: "alaalasecret",
       S3_FORCE_PATH_STYLE: "false",
+      RSVP_SIGNING_SECRET: VALID_RSVP_SECRET,
+      REMINDER_WORKER_IN_PROCESS: "true",
+      REMINDER_WORKER_POLL_INTERVAL_SECONDS: "15",
     });
+
+    const expectedSmtp = {
+      host: "smtp.example.com",
+      port: 465,
+      from: "Alaala <noreply@alaala.local>",
+      secure: true,
+      auth: {
+        user: "mailer",
+        pass: "secret",
+      },
+    };
 
     expect(result).toEqual({
       ok: true,
@@ -45,16 +66,7 @@ describe("parseEnv", () => {
         port: 4123,
         appBaseUrl: "https://alaala.example.com",
         databaseUrl: "postgresql://alaala:alaala@localhost:5432/alaala",
-        smtp: {
-          host: "smtp.example.com",
-          port: 465,
-          from: "Alaala <noreply@alaala.local>",
-          secure: true,
-          auth: {
-            user: "mailer",
-            pass: "secret",
-          },
-        },
+        smtp: expectedSmtp,
         s3: {
           internalEndpoint: "http://minio:9000",
           publicEndpoint: "https://media.alaala.example",
@@ -63,6 +75,13 @@ describe("parseEnv", () => {
           accessKeyId: "alaala",
           secretAccessKey: "alaalasecret",
           forcePathStyle: false,
+        },
+        rsvpSigningSecret: VALID_RSVP_SECRET,
+        reminderWorker: {
+          kind: "in_process",
+          pollIntervalSeconds: 15,
+          rsvpSigningSecret: VALID_RSVP_SECRET,
+          smtp: expectedSmtp,
         },
       },
     });
@@ -92,7 +111,7 @@ describe("parseEnv", () => {
     });
   });
 
-  it("rejects invalid DATABASE_URL, APP_BASE_URL with query/fragment, partial SMTP credentials, SMTP without SMTP_HOST, or partial/invalid S3 config", () => {
+  it("rejects invalid DATABASE_URL, APP_BASE_URL, SMTP, S3, RSVP signing secret, and reminder worker settings", () => {
     const base = { DATABASE_URL: "postgres://alaala:alaala@localhost:5432/alaala" };
     const validS3 = {
       S3_INTERNAL_ENDPOINT: "http://localhost:9000",
@@ -123,6 +142,58 @@ describe("parseEnv", () => {
       parseEnv({ ...base, ...validS3, S3_INTERNAL_ENDPOINT: "http://user:pass@minio:9000" }).ok,
     ).toBe(false);
     expect(parseEnv({ ...base, ...validS3, S3_FORCE_PATH_STYLE: "yes" }).ok).toBe(false);
+    expect(parseEnv({ ...base, RSVP_SIGNING_SECRET: "too-short" }).ok).toBe(false);
+    expect(parseEnv({ ...base, REMINDER_WORKER_IN_PROCESS: "true" }).ok).toBe(false);
+    expect(
+      parseEnv({
+        ...base,
+        REMINDER_WORKER_IN_PROCESS: "true",
+        RSVP_SIGNING_SECRET: VALID_RSVP_SECRET,
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseEnv({
+        ...base,
+        REMINDER_WORKER_IN_PROCESS: "true",
+        SMTP_HOST: "localhost",
+      }).ok,
+    ).toBe(false);
+    expect(parseEnv({ ...base, REMINDER_WORKER_IN_PROCESS: "yes" }).ok).toBe(false);
+    expect(parseEnv({ ...base, REMINDER_WORKER_POLL_INTERVAL_SECONDS: "0" }).ok).toBe(false);
+    expect(parseEnv({ ...base, REMINDER_WORKER_POLL_INTERVAL_SECONDS: "86401" }).ok).toBe(false);
+    expect(parseEnv({ ...base, REMINDER_WORKER_POLL_INTERVAL_SECONDS: "abc" }).ok).toBe(false);
+  });
+});
+
+describe("parseWorkerEnv", () => {
+  it("requires both RSVP_SIGNING_SECRET and SMTP_HOST, ignores unrelated S3 vars, and returns typed worker configuration", () => {
+    const base = { DATABASE_URL: "postgres://alaala:alaala@localhost:5432/alaala" };
+    expect(parseWorkerEnv(base).ok).toBe(false);
+    expect(parseWorkerEnv({ ...base, RSVP_SIGNING_SECRET: VALID_RSVP_SECRET }).ok).toBe(false);
+    expect(parseWorkerEnv({ ...base, SMTP_HOST: "localhost" }).ok).toBe(false);
+
+    const parsed = parseWorkerEnv({
+      ...base,
+      SMTP_HOST: "localhost",
+      RSVP_SIGNING_SECRET: VALID_RSVP_SECRET,
+      REMINDER_WORKER_POLL_INTERVAL_SECONDS: "30",
+      S3_BUCKET: "partial-server-only-setting-ignored-by-worker",
+    });
+    expect(parsed).toEqual({
+      ok: true,
+      value: {
+        appBaseUrl: "http://localhost:3000",
+        databaseUrl: "postgres://alaala:alaala@localhost:5432/alaala",
+        smtp: {
+          host: "localhost",
+          port: 1025,
+          from: "Alaala <noreply@alaala.local>",
+          secure: false,
+        },
+        rsvpSigningSecret: VALID_RSVP_SECRET,
+        pollIntervalSeconds: 30,
+      },
+    });
   });
 });
 
