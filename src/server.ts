@@ -76,6 +76,9 @@ function startServer(): void {
     emailSender,
     imageStore,
     appBaseUrl: envResult.value.appBaseUrl,
+    ...(envResult.value.rsvpSigningSecret !== undefined
+      ? { rsvpSigningSecret: envResult.value.rsvpSigningSecret }
+      : {}),
   });
 
   const reminderLoop = maybeStartInProcessReminderWorker(envResult.value, db, emailSender);

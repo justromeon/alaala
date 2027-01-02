@@ -256,3 +256,34 @@ export const occasionReminderDispatches = pgTable(
     ),
   ],
 );
+
+export const rsvps = pgTable(
+  "rsvps",
+  {
+    id: uuid("id").primaryKey(),
+    occasionId: uuid("occasion_id")
+      .notNull()
+      .references(() => occasions.id, { onDelete: "cascade" }),
+    occurrenceYear: integer("occurrence_year").notNull(),
+    memberId: uuid("member_id")
+      .notNull()
+      .references(() => members.id, { onDelete: "cascade" }),
+    response: text("response").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    unique("rsvps_unique_member_occurrence").on(
+      table.occasionId,
+      table.occurrenceYear,
+      table.memberId,
+    ),
+    index("rsvps_occasion_year_idx").on(table.occasionId, table.occurrenceYear),
+    index("rsvps_member_id_idx").on(table.memberId),
+    check("rsvps_response_check", sql`${table.response} IN ('going', 'not_going')`),
+    check(
+      "rsvps_occurrence_year_check",
+      sql`${table.occurrenceYear} >= 1 AND ${table.occurrenceYear} <= 9999`,
+    ),
+  ],
+);
