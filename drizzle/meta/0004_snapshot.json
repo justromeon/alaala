@@ -1,5 +1,5 @@
 {
-  "id": "e99cb8e7-4dcc-4aa8-89d4-8ab7a0d532d4",
+  "id": "ef61a1f3-baec-4aad-be69-da027e93a455",
   "prevId": "a2541889-c125-49e8-a3dd-7cde7d0fc5b9",
   "version": "7",
   "dialect": "postgresql",
@@ -637,6 +637,10 @@
         "occasion_reminder_dispatches_status_check": {
           "name": "occasion_reminder_dispatches_status_check",
           "value": "\"occasion_reminder_dispatches\".\"status\" IN ('pending', 'sent', 'failed')"
+        },
+        "occasion_reminder_dispatches_status_timestamps_check": {
+          "name": "occasion_reminder_dispatches_status_timestamps_check",
+          "value": "(\"occasion_reminder_dispatches\".\"status\" = 'pending' AND \"occasion_reminder_dispatches\".\"sent_at\" IS NULL AND \"occasion_reminder_dispatches\".\"failed_at\" IS NULL) OR (\"occasion_reminder_dispatches\".\"status\" = 'sent' AND \"occasion_reminder_dispatches\".\"sent_at\" IS NOT NULL AND \"occasion_reminder_dispatches\".\"failed_at\" IS NULL) OR (\"occasion_reminder_dispatches\".\"status\" = 'failed' AND \"occasion_reminder_dispatches\".\"sent_at\" IS NULL AND \"occasion_reminder_dispatches\".\"failed_at\" IS NOT NULL)"
         },
         "occasion_reminder_dispatches_year_check": {
           "name": "occasion_reminder_dispatches_year_check",

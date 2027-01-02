@@ -247,6 +247,10 @@ export const occasionReminderDispatches = pgTable(
       sql`${table.status} IN ('pending', 'sent', 'failed')`,
     ),
     check(
+      "occasion_reminder_dispatches_status_timestamps_check",
+      sql`(${table.status} = 'pending' AND ${table.sentAt} IS NULL AND ${table.failedAt} IS NULL) OR (${table.status} = 'sent' AND ${table.sentAt} IS NOT NULL AND ${table.failedAt} IS NULL) OR (${table.status} = 'failed' AND ${table.sentAt} IS NULL AND ${table.failedAt} IS NOT NULL)`,
+    ),
+    check(
       "occasion_reminder_dispatches_year_check",
       sql`${table.occurrenceYear} >= 1 AND ${table.occurrenceYear} <= 9999`,
     ),

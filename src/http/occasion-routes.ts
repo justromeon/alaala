@@ -57,13 +57,17 @@ const occasionAudienceSchema = z
   .openapi("OccasionAudience");
 
 const occasionAudienceInputSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("all_friends"),
-  }),
-  z.object({
-    kind: z.literal("selected_friends"),
-    inviteeIds: z.array(z.string()),
-  }),
+  z
+    .object({
+      kind: z.literal("all_friends"),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("selected_friends"),
+      inviteeIds: z.array(z.string()),
+    })
+    .strict(),
 ]);
 
 const occasionLifecycleSchema = z
@@ -403,6 +407,19 @@ function serializeMemberSummary(member: MemberSummary): z.infer<typeof memberSum
   };
 }
 
+function serializeRecurrence(
+  occasion: OccasionView["occasion"],
+): z.infer<typeof occasionRecurrenceSchema> {
+  switch (occasion.kind) {
+    case "one_off":
+      return { kind: "one_off", date: occasion.date };
+    case "annual":
+      return { kind: "annual", date: occasion.date, isDefaultBirthday: false };
+    case "default_birthday":
+      return { kind: "annual", date: occasion.date, isDefaultBirthday: true };
+  }
+}
+
 function serializeOccasion(view: OccasionView): z.infer<typeof occasionResponseSchema> {
   const { occasion, audienceView } = view;
   return {
@@ -410,14 +427,7 @@ function serializeOccasion(view: OccasionView): z.infer<typeof occasionResponseS
     hostId: occasion.hostId,
     title: occasion.title,
     message: occasion.message ?? null,
-    recurrence:
-      occasion.recurrence.kind === "one_off"
-        ? { kind: "one_off", date: occasion.recurrence.date }
-        : {
-            kind: "annual",
-            date: occasion.recurrence.date,
-            isDefaultBirthday: occasion.recurrence.isDefaultBirthday,
-          },
+    recurrence: serializeRecurrence(occasion),
     localTime: occasion.localTime ?? null,
     leadDays: occasion.leadDays,
     audience:

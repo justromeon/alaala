@@ -867,6 +867,125 @@ describe("Occasions API", () => {
       ]),
     );
   });
+
+  it("rejects rescheduling a past SelectedFriends Occasion into the future or to annual when an invitee was unfriended", async () => {
+    const { app } = buildHarness(testDb, { isoNow: "2026-05-01T09:00:00.000Z" });
+    const alice = await signupMember(app, {
+      handle: "alice",
+      email: "alice@example.com",
+      displayName: "Alice Reyes",
+    });
+    const bob = await signupMember(app, {
+      handle: "bob",
+      email: "bob@example.com",
+      displayName: "Bob Santos",
+    });
+
+    const friendshipId = await becomeFriends(app, alice, bob);
+    const pastOccasionId = await createTestOccasion(app, alice.cookie, {
+      title: "Past Reunion",
+      recurrence: "one_off",
+      date: "2026-04-20",
+      leadDays: 3,
+      audience: { kind: "selected_friends", inviteeIds: [bob.id] },
+    });
+
+    // Unfriend Bob (past one-off keeps historical invitee record)
+    const unfriendRes = await app.request(`/api/friendships/${friendshipId}`, {
+      method: "DELETE",
+      headers: { cookie: alice.cookie },
+    });
+    expect(unfriendRes.status).toBe(200);
+
+    // Rescheduling the past one-off into the future without updating audience must fail
+    const rescheduleFutureRes = await app.request(`/api/occasions/${pastOccasionId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie: alice.cookie },
+      body: JSON.stringify({ date: "2026-06-01" }),
+    });
+    expect(rescheduleFutureRes.status).toBe(400);
+    expect(await rescheduleFutureRes.json()).toEqual({
+      error: {
+        code: "VALIDATION_FAILED",
+        fields: [{ field: "audience.inviteeIds", code: "NON_FRIEND_INVITEE" }],
+      },
+    });
+
+    // Converting the past one-off to annual without updating audience must also fail
+    const convertAnnualRes = await app.request(`/api/occasions/${pastOccasionId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie: alice.cookie },
+      body: JSON.stringify({ recurrence: "annual" }),
+    });
+    expect(convertAnnualRes.status).toBe(400);
+    expect(await convertAnnualRes.json()).toEqual({
+      error: {
+        code: "VALIDATION_FAILED",
+        fields: [{ field: "audience.inviteeIds", code: "NON_FRIEND_INVITEE" }],
+      },
+    });
+  });
+
+  it("blocks hard-deleting a custom Occasion while a reminder dispatch is pending and rejects unknown audience fields", async () => {
+    const { app } = buildHarness(testDb, { isoNow: "2026-05-01T09:00:00.000Z" });
+    const alice = await signupMember(app, {
+      handle: "alice",
+      email: "alice@example.com",
+      displayName: "Alice Reyes",
+    });
+    const bob = await signupMember(app, {
+      handle: "bob",
+      email: "bob@example.com",
+      displayName: "Bob Santos",
+    });
+    await becomeFriends(app, alice, bob);
+
+    // Unknown field on all_friends audience is rejected strictly
+    const malformedAudienceRes = await app.request("/api/occasions", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: alice.cookie },
+      body: JSON.stringify({
+        title: "Strict Audience Test",
+        recurrence: "one_off",
+        date: "2026-05-10",
+        leadDays: 3,
+        audience: { kind: "all_friends", inviteeIds: [bob.id] },
+      }),
+    });
+    expect(malformedAudienceRes.status).toBe(400);
+
+    // Pending dispatch blocks hard-delete just like sent dispatches
+    const occasionId = await createTestOccasion(app, alice.cookie, {
+      title: "In-Flight Reminder Dinner",
+      recurrence: "one_off",
+      date: "2026-05-10",
+      leadDays: 7,
+      audience: { kind: "selected_friends", inviteeIds: [bob.id] },
+    });
+    const scheduledTime = new Date("2026-05-03T01:00:00.000Z");
+    await testDb.client.db.insert(occasionReminderDispatches).values({
+      id: randomUUID(),
+      occasionId,
+      occurrenceYear: 2026,
+      recipientMemberId: bob.id,
+      status: "pending",
+      scheduledFor: scheduledTime,
+      sentAt: null,
+      failedAt: null,
+      failureReason: null,
+      createdAt: scheduledTime,
+      updatedAt: scheduledTime,
+    });
+
+    const deletePendingRes = await app.request(`/api/occasions/${occasionId}`, {
+      method: "DELETE",
+      headers: { cookie: alice.cookie },
+    });
+    expect(deletePendingRes.status).toBe(409);
+    expect(await deletePendingRes.json()).toMatchObject({
+      error: { code: "OCCASION_HAS_SENT_REMINDERS" },
+    });
+  });
 });
 
 async function createTestOccasion(

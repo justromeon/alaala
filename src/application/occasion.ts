@@ -1,10 +1,17 @@
 import { and, asc, desc, eq, gte, inArray, ne, or } from "drizzle-orm";
-import { createMemberId, type MemberId, type MemberIdError } from "../domain/member";
+import {
+  createMemberId,
+  type Birthdate,
+  type DisplayName,
+  type MemberId,
+  type MemberIdError,
+} from "../domain/member";
 import {
   cancelOccasion as cancelOccasionDomain,
   createActiveOccasionState,
   createAnnualRecurrence,
   createCancelledOccasionState,
+  createDefaultBirthdayOccasion,
   createLeadDays,
   createOccasion as createOccasionDomain,
   createOccasionId,
@@ -15,13 +22,17 @@ import {
   createSafeHttpUrl,
   createSelectedFriendsAudience,
   generateOccasionId,
+  parseOptionalLocalTime,
   parseOptionalOccasionMessage,
   parseOptionalSafeHttpUrl,
   pauseOccasion as pauseOccasionDomain,
   resumeOccasion as resumeOccasionDomain,
+  syncDefaultBirthdayDate,
   updateOccasion as updateOccasionDomain,
   validateDeleteOccasion,
   type ConfigurableOccasionAudience,
+  type CustomOccasionRecurrence,
+  type DefaultBirthdayOccasion,
   type LeadDays,
   type LeadDaysError,
   type Occasion,
@@ -30,9 +41,9 @@ import {
   type OccasionIdError,
   type OccasionLifecycle,
   type OccasionLinks,
+  type OccasionLinksPatch,
   type OccasionMessage,
   type OccasionPatch,
-  type OccasionRecurrence,
   type OccasionTitle,
   type OccasionTitleError,
   type OptionalFieldPatch,
@@ -40,6 +51,7 @@ import {
   type OptionalSafeHttpUrlError,
   type SafeHttpUrl,
   type SelectedFriendsAudienceError,
+  type UpdateOccasionError as DomainUpdateOccasionError,
 } from "../domain/occasion";
 import type { DatabaseClient, DatabaseTransaction } from "../infrastructure/db/client";
 import {
@@ -212,17 +224,11 @@ export type OccasionService = {
 };
 
 type OccasionRow = typeof occasions.$inferSelect;
+type OccasionInsert = typeof occasions.$inferInsert;
 
 type ParsedAudienceInput =
   | { readonly kind: "all_friends" }
   | { readonly kind: "selected_friends"; readonly inviteeIds: readonly MemberId[] };
-
-type LinksPatch = {
-  readonly facebookUrl?: OptionalFieldPatch<SafeHttpUrl>;
-  readonly websiteUrl?: OptionalFieldPatch<SafeHttpUrl>;
-  readonly googleMapsUrl?: OptionalFieldPatch<SafeHttpUrl>;
-  readonly externalSignupUrl?: OptionalFieldPatch<SafeHttpUrl>;
-};
 
 type ParsedCreateInput = {
   readonly title: OccasionTitle;
@@ -243,7 +249,7 @@ type ParsedUpdateInput = {
   readonly localTime: OptionalFieldPatch<LocalTime> | undefined;
   readonly leadDays: LeadDays | undefined;
   readonly audience: ParsedAudienceInput | undefined;
-  readonly links: LinksPatch | undefined;
+  readonly links: OccasionLinksPatch | undefined;
 };
 
 function dateToUtcTimestamp(date: Date, columnName: string): UtcTimestamp {
@@ -288,20 +294,6 @@ function hydrateOccasionLifecycle(row: OccasionRow): OccasionLifecycle {
   }
 }
 
-function hydrateOccasionRecurrence(row: OccasionRow, date: PlainDate): OccasionRecurrence {
-  switch (row.recurrenceKind) {
-    case "one_off":
-      if (row.isDefaultBirthday) {
-        throw new Error(`Corrupt default birthday with one_off recurrence: ${row.id}`);
-      }
-      return createOneOffRecurrence(date);
-    case "annual":
-      return { kind: "annual", date, isDefaultBirthday: row.isDefaultBirthday };
-    default:
-      throw new Error(`Corrupt persisted recurrence kind: ${row.id} (${row.recurrenceKind})`);
-  }
-}
-
 function hydrateOccasionAudience(
   row: OccasionRow,
   inviteeIds: readonly MemberId[],
@@ -320,14 +312,43 @@ function hydrateOccasionAudience(
   }
 }
 
-function hydrateOccasion(row: OccasionRow, inviteeIds: readonly MemberId[]): Occasion {
-  const id = createOccasionId(row.id);
+function assembleHydratedOccasion(
+  row: OccasionRow,
+  base: Omit<Occasion, "kind" | "lifecycle">,
+  lifecycle: OccasionLifecycle,
+): Occasion {
+  if (row.isDefaultBirthday) {
+    if (row.recurrenceKind !== "annual" || lifecycle.status === "cancelled") {
+      throw new Error(`Corrupt default birthday occasion row: ${row.id}`);
+    }
+    return { ...base, kind: "default_birthday", lifecycle };
+  }
+
+  switch (row.recurrenceKind) {
+    case "one_off":
+      if (lifecycle.status === "paused") {
+        throw new Error(`Corrupt paused one-off occasion row: ${row.id}`);
+      }
+      return { ...base, kind: "one_off", lifecycle };
+    case "annual":
+      return { ...base, kind: "annual", lifecycle };
+    default:
+      throw new Error(`Corrupt persisted recurrence kind: ${row.id} (${row.recurrenceKind})`);
+  }
+}
+
+function hydrateOccasion(
+  row: OccasionRow,
+  inviteeIds: readonly MemberId[],
+  preparsedId?: OccasionId,
+): Occasion {
+  const idResult = preparsedId !== undefined ? ok(preparsedId) : createOccasionId(row.id);
   const hostId = createMemberId(row.hostId);
   const title = createOccasionTitle(row.title);
   const date = createPlainDate(row.occasionDate);
   const leadDays = createLeadDays(row.leadDays);
 
-  if (!id.ok || !hostId.ok || !title.ok || !date.ok || !leadDays.ok) {
+  if (!idResult.ok || !hostId.ok || !title.ok || !date.ok || !leadDays.ok) {
     throw new Error(`Corrupt persisted occasion row: ${row.id}`);
   }
 
@@ -349,12 +370,12 @@ function hydrateOccasion(row: OccasionRow, inviteeIds: readonly MemberId[]): Occ
     localTime = parsedTime.value;
   }
 
-  return {
-    id: id.value,
+  const base = {
+    id: idResult.value,
     hostId: hostId.value,
     title: title.value,
     message,
-    recurrence: hydrateOccasionRecurrence(row, date.value),
+    date: date.value,
     localTime,
     leadDays: leadDays.value,
     audience: hydrateOccasionAudience(row, inviteeIds),
@@ -364,9 +385,78 @@ function hydrateOccasion(row: OccasionRow, inviteeIds: readonly MemberId[]): Occ
       googleMapsUrl: parsePersistedUrl(row.googleMapsUrl, "google_maps_url", row.id),
       externalSignupUrl: parsePersistedUrl(row.externalSignupUrl, "external_signup_url", row.id),
     },
-    lifecycle: hydrateOccasionLifecycle(row),
     createdAt: dateToUtcTimestamp(row.createdAt, "created_at"),
     updatedAt: dateToUtcTimestamp(row.updatedAt, "updated_at"),
+  };
+
+  return assembleHydratedOccasion(row, base, hydrateOccasionLifecycle(row));
+}
+
+function lifecycleColumns(lifecycle: OccasionLifecycle): {
+  readonly status: OccasionLifecycle["status"];
+  readonly pausedAt: Date | null;
+  readonly cancelledAt: Date | null;
+} {
+  switch (lifecycle.status) {
+    case "active":
+      return { status: "active", pausedAt: null, cancelledAt: null };
+    case "paused":
+      return {
+        status: "paused",
+        pausedAt: new Date(toEpochMs(lifecycle.pausedAt)),
+        cancelledAt: null,
+      };
+    case "cancelled":
+      return {
+        status: "cancelled",
+        pausedAt: null,
+        cancelledAt: new Date(toEpochMs(lifecycle.cancelledAt)),
+      };
+  }
+}
+
+function recurrenceColumns(occasion: Occasion): {
+  readonly recurrenceKind: "one_off" | "annual";
+  readonly isDefaultBirthday: boolean;
+} {
+  switch (occasion.kind) {
+    case "one_off":
+      return { recurrenceKind: "one_off", isDefaultBirthday: false };
+    case "annual":
+      return { recurrenceKind: "annual", isDefaultBirthday: false };
+    case "default_birthday":
+      return { recurrenceKind: "annual", isDefaultBirthday: true };
+  }
+}
+
+function audienceKindColumn(audience: OccasionAudience): "all_friends" | "selected_friends" {
+  switch (audience.kind) {
+    case "all_friends":
+      return "all_friends";
+    case "selected_friends":
+    case "selected_friends_depleted":
+      return "selected_friends";
+  }
+}
+
+function toOccasionInsertRow(occasion: Occasion): OccasionInsert {
+  return {
+    id: occasion.id,
+    hostId: occasion.hostId,
+    title: occasion.title,
+    message: occasion.message ?? null,
+    ...recurrenceColumns(occasion),
+    occasionDate: occasion.date,
+    localTime: occasion.localTime ?? null,
+    leadDays: occasion.leadDays,
+    audienceKind: audienceKindColumn(occasion.audience),
+    facebookUrl: occasion.links.facebookUrl ?? null,
+    websiteUrl: occasion.links.websiteUrl ?? null,
+    googleMapsUrl: occasion.links.googleMapsUrl ?? null,
+    externalSignupUrl: occasion.links.externalSignupUrl ?? null,
+    ...lifecycleColumns(occasion.lifecycle),
+    createdAt: new Date(toEpochMs(occasion.createdAt)),
+    updatedAt: new Date(toEpochMs(occasion.updatedAt)),
   };
 }
 
@@ -380,19 +470,6 @@ function collectField<TValue, TCode>(
     return undefined;
   }
   return result.value;
-}
-
-function parseOptionalLocalTime(
-  raw: string | null | undefined,
-): Result<LocalTime | undefined, LocalTimeError> {
-  if (raw === undefined || raw === null) {
-    return ok(undefined);
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return ok(undefined);
-  }
-  return createLocalTime(trimmed);
 }
 
 function parseAudienceInput(
@@ -544,7 +621,7 @@ function parseLinkPatchField(
 function parseLinksPatch(
   raw: OccasionLinksInput | undefined,
   errors: OccasionFieldValidationError[],
-): LinksPatch | undefined {
+): OccasionLinksPatch | undefined {
   if (!hasAnyLinkKey(raw)) {
     return undefined;
   }
@@ -659,52 +736,18 @@ function parseUpdateInput(input: UpdateOccasionCommand): Result<
   });
 }
 
-function applyOptionalPatch<T>(
-  current: T | undefined,
-  patch: OptionalFieldPatch<T> | undefined,
-): T | undefined {
-  if (patch === undefined) {
-    return current;
-  }
-  switch (patch.kind) {
-    case "set":
-      return patch.value;
-    case "clear":
-      return undefined;
-  }
-}
-
-function mergeOccasionLinks(current: OccasionLinks, patch: LinksPatch | undefined): OccasionLinks {
-  if (patch === undefined) {
-    return current;
-  }
-  return {
-    facebookUrl: applyOptionalPatch(current.facebookUrl, patch.facebookUrl),
-    websiteUrl: applyOptionalPatch(current.websiteUrl, patch.websiteUrl),
-    googleMapsUrl: applyOptionalPatch(current.googleMapsUrl, patch.googleMapsUrl),
-    externalSignupUrl: applyOptionalPatch(current.externalSignupUrl, patch.externalSignupUrl),
-  };
-}
-
-async function loadAcceptedFriendIdsInTx(
+async function lockAcceptedFriendIdsInTx(
   tx: DatabaseTransaction,
   hostId: MemberId,
-  candidateIds: readonly MemberId[],
+  candidateIds?: readonly MemberId[],
 ): Promise<ReadonlySet<MemberId>> {
-  if (candidateIds.length === 0) {
+  if (candidateIds?.length === 0) {
     return new Set();
   }
 
-  const rows = await tx
-    .select({
-      memberLowId: friendships.memberLowId,
-      memberHighId: friendships.memberHighId,
-    })
-    .from(friendships)
-    .where(
-      and(
-        eq(friendships.status, "accepted"),
-        or(
+  const pairFilter =
+    candidateIds !== undefined
+      ? or(
           and(
             eq(friendships.memberLowId, hostId),
             inArray(friendships.memberHighId, [...candidateIds]),
@@ -713,44 +756,47 @@ async function loadAcceptedFriendIdsInTx(
             eq(friendships.memberHighId, hostId),
             inArray(friendships.memberLowId, [...candidateIds]),
           ),
-        ),
-      ),
-    )
+        )
+      : or(eq(friendships.memberLowId, hostId), eq(friendships.memberHighId, hostId));
+
+  const rows = await tx
+    .select({
+      id: friendships.id,
+      memberLowId: friendships.memberLowId,
+      memberHighId: friendships.memberHighId,
+    })
+    .from(friendships)
+    .where(and(eq(friendships.status, "accepted"), pairFilter))
+    .orderBy(asc(friendships.id))
     .for("share");
 
   const accepted = new Set<MemberId>();
   for (const row of rows) {
     const friendRawId = row.memberLowId === hostId ? row.memberHighId : row.memberLowId;
     const friendId = createMemberId(friendRawId);
-    if (friendId.ok) {
-      accepted.add(friendId.value);
+    if (!friendId.ok) {
+      throw new Error(`Corrupt member ID in friendships row ${row.id}: ${friendRawId}`);
     }
+    accepted.add(friendId.value);
   }
   return accepted;
 }
 
-async function resolveConfigurableAudienceInTx(
-  tx: DatabaseTransaction,
+function validateAudienceWithFriends(
   hostId: MemberId,
   parsedAudience: ParsedAudienceInput,
-): Promise<
-  Result<
-    ConfigurableOccasionAudience,
-    {
-      readonly kind: "VALIDATION_FAILED";
-      readonly fields: NonEmptyArray<OccasionFieldValidationError>;
-    }
-  >
+  acceptedFriends: ReadonlySet<MemberId>,
+): Result<
+  ConfigurableOccasionAudience,
+  {
+    readonly kind: "VALIDATION_FAILED";
+    readonly fields: NonEmptyArray<OccasionFieldValidationError>;
+  }
 > {
   switch (parsedAudience.kind) {
     case "all_friends":
       return ok({ kind: "all_friends" });
     case "selected_friends": {
-      const acceptedFriends = await loadAcceptedFriendIdsInTx(
-        tx,
-        hostId,
-        parsedAudience.inviteeIds,
-      );
       const audience = createSelectedFriendsAudience(
         parsedAudience.inviteeIds,
         hostId,
@@ -801,6 +847,38 @@ async function fetchInviteesByOccasionId(
   return result;
 }
 
+type LockedOccasionRecord = {
+  readonly occasion: Occasion;
+  readonly invitees: readonly MemberSummary[];
+};
+
+async function lockAndHydrateOccasionInTx(
+  tx: DatabaseTransaction,
+  hostId: MemberId,
+  occasionId: OccasionId,
+): Promise<LockedOccasionRecord | undefined> {
+  const rows = await tx
+    .select()
+    .from(occasions)
+    .where(and(eq(occasions.id, occasionId), eq(occasions.hostId, hostId)))
+    .for("update")
+    .limit(1);
+
+  const row = rows[0];
+  if (row === undefined) {
+    return undefined;
+  }
+
+  const inviteesMap = await fetchInviteesByOccasionId(tx, [occasionId]);
+  const invitees = inviteesMap.get(occasionId) ?? [];
+  const occasion = hydrateOccasion(
+    row,
+    invitees.map((member) => member.id),
+    occasionId,
+  );
+  return { occasion, invitees };
+}
+
 function buildOccasionView(occasion: Occasion, invitees: readonly MemberSummary[]): OccasionView {
   switch (occasion.audience.kind) {
     case "all_friends":
@@ -811,37 +889,84 @@ function buildOccasionView(occasion: Occasion, invitees: readonly MemberSummary[
   }
 }
 
-function lifecycleColumns(lifecycle: OccasionLifecycle): {
-  readonly status: OccasionLifecycle["status"];
-  readonly pausedAt: Date | null;
-  readonly cancelledAt: Date | null;
-} {
-  switch (lifecycle.status) {
-    case "active":
-      return { status: "active", pausedAt: null, cancelledAt: null };
-    case "paused":
-      return {
-        status: "paused",
-        pausedAt: new Date(toEpochMs(lifecycle.pausedAt)),
-        cancelledAt: null,
-      };
-    case "cancelled":
-      return {
-        status: "cancelled",
-        pausedAt: null,
-        cancelledAt: new Date(toEpochMs(lifecycle.cancelledAt)),
-      };
+function parseMemberTimezoneOrThrow(rawTimezone: string, memberId: string): IanaTimezone {
+  const parsed = createIanaTimezone(rawTimezone);
+  if (!parsed.ok) {
+    throw new Error(`Corrupt persisted member timezone for ${memberId}: ${rawTimezone}`);
   }
+  return parsed.value;
 }
 
-function audienceKindColumn(audience: OccasionAudience): "all_friends" | "selected_friends" {
-  switch (audience.kind) {
-    case "all_friends":
-      return "all_friends";
-    case "selected_friends":
-    case "selected_friends_depleted":
-      return "selected_friends";
+async function fetchMemberTimezoneInTx(
+  tx: DatabaseTransaction,
+  memberId: MemberId,
+): Promise<IanaTimezone> {
+  const rows = await tx
+    .select({ timezone: members.timezone })
+    .from(members)
+    .where(eq(members.id, memberId))
+    .limit(1);
+  const row = rows[0];
+  if (row === undefined) {
+    throw new Error(`Missing member row while loading timezone for ${memberId}`);
   }
+  return parseMemberTimezoneOrThrow(row.timezone, memberId);
+}
+
+export async function provisionDefaultBirthdayInTx(
+  tx: DatabaseTransaction,
+  params: {
+    readonly hostId: MemberId;
+    readonly displayName: DisplayName;
+    readonly birthdate: Birthdate;
+    readonly now: UtcTimestamp;
+  },
+): Promise<DefaultBirthdayOccasion> {
+  const birthday = createDefaultBirthdayOccasion({
+    id: generateOccasionId(),
+    hostId: params.hostId,
+    displayName: params.displayName,
+    birthdate: params.birthdate,
+    now: params.now,
+  });
+
+  await tx.insert(occasions).values(toOccasionInsertRow(birthday));
+  return birthday;
+}
+
+export async function syncDefaultBirthdayDateInTx(
+  tx: DatabaseTransaction,
+  params: {
+    readonly hostId: MemberId;
+    readonly birthdate: Birthdate;
+    readonly now: UtcTimestamp;
+  },
+): Promise<void> {
+  const rows = await tx
+    .select()
+    .from(occasions)
+    .where(and(eq(occasions.hostId, params.hostId), eq(occasions.isDefaultBirthday, true)))
+    .for("update")
+    .limit(1);
+
+  const row = rows[0];
+  if (row === undefined) {
+    return;
+  }
+
+  const hydrated = hydrateOccasion(row, []);
+  if (hydrated.kind !== "default_birthday") {
+    throw new Error(`Expected default_birthday occasion for row ${row.id}`);
+  }
+
+  const synced = syncDefaultBirthdayDate(hydrated, params.birthdate, params.now);
+  await tx
+    .update(occasions)
+    .set({
+      occasionDate: synced.date,
+      updatedAt: new Date(toEpochMs(synced.updatedAt)),
+    })
+    .where(eq(occasions.id, synced.id));
 }
 
 async function createOccasion(
@@ -859,7 +984,11 @@ async function createOccasion(
   const data = parsed.value;
 
   return deps.db.db.transaction(async (tx) => {
-    const audience = await resolveConfigurableAudienceInTx(tx, hostId, data.audience);
+    const acceptedFriends =
+      data.audience.kind === "selected_friends"
+        ? await lockAcceptedFriendIdsInTx(tx, hostId, data.audience.inviteeIds)
+        : new Set<MemberId>();
+    const audience = validateAudienceWithFriends(hostId, data.audience, acceptedFriends);
     if (!audience.ok) {
       return audience;
     }
@@ -882,25 +1011,7 @@ async function createOccasion(
       now,
     });
 
-    await tx.insert(occasions).values({
-      id: occasion.id,
-      hostId: occasion.hostId,
-      title: occasion.title,
-      message: occasion.message ?? null,
-      recurrenceKind: occasion.recurrence.kind,
-      occasionDate: occasion.recurrence.date,
-      localTime: occasion.localTime ?? null,
-      leadDays: occasion.leadDays,
-      isDefaultBirthday: false,
-      audienceKind: audienceKindColumn(occasion.audience),
-      facebookUrl: occasion.links.facebookUrl ?? null,
-      websiteUrl: occasion.links.websiteUrl ?? null,
-      googleMapsUrl: occasion.links.googleMapsUrl ?? null,
-      externalSignupUrl: occasion.links.externalSignupUrl ?? null,
-      ...lifecycleColumns(occasion.lifecycle),
-      createdAt: nowDate,
-      updatedAt: nowDate,
-    });
+    await tx.insert(occasions).values(toOccasionInsertRow(occasion));
 
     if (audience.value.kind === "selected_friends") {
       await tx.insert(occasionInvitees).values(
@@ -947,48 +1058,39 @@ async function listOccasions(
     return [];
   }
 
-  const occasionIds: OccasionId[] = [];
-  for (const row of rows) {
+  const parsedRows = rows.map((row) => {
     const id = createOccasionId(row.id);
     if (!id.ok) {
       throw new Error(`Corrupt occasion row id: ${row.id}`);
     }
-    occasionIds.push(id.value);
-  }
+    return { row, id: id.value };
+  });
 
-  const inviteesByOccasion = await fetchInviteesByOccasionId(deps.db.db, occasionIds);
+  const inviteesByOccasion = await fetchInviteesByOccasionId(
+    deps.db.db,
+    parsedRows.map((entry) => entry.id),
+  );
 
-  const views = rows.map((row) => {
-    const id = createOccasionId(row.id);
-    if (!id.ok) {
-      throw new Error(`Corrupt occasion row id: ${row.id}`);
-    }
-    const invitees = inviteesByOccasion.get(id.value) ?? [];
+  const views = parsedRows.map(({ row, id }) => {
+    const invitees = inviteesByOccasion.get(id) ?? [];
     const occasion = hydrateOccasion(
       row,
       invitees.map((member) => member.id),
+      id,
     );
     return buildOccasionView(occasion, invitees);
   });
 
   return [...views].sort((left, right) => {
-    const leftDefault =
-      left.occasion.recurrence.kind === "annual" && left.occasion.recurrence.isDefaultBirthday
-        ? 0
-        : 1;
-    const rightDefault =
-      right.occasion.recurrence.kind === "annual" && right.occasion.recurrence.isDefaultBirthday
-        ? 0
-        : 1;
+    const leftDefault = left.occasion.kind === "default_birthday" ? 0 : 1;
+    const rightDefault = right.occasion.kind === "default_birthday" ? 0 : 1;
     if (leftDefault !== rightDefault) {
       return leftDefault - rightDefault;
     }
-    const leftRank = lifecycleSortRank(left.occasion.lifecycle.status);
-    const rightRank = lifecycleSortRank(right.occasion.lifecycle.status);
-    if (leftRank !== rightRank) {
-      return leftRank - rightRank;
-    }
-    return 0;
+    return (
+      lifecycleSortRank(left.occasion.lifecycle.status) -
+      lifecycleSortRank(right.occasion.lifecycle.status)
+    );
   });
 }
 
@@ -1018,19 +1120,21 @@ async function getOccasion(
   const occasion = hydrateOccasion(
     row,
     invitees.map((member) => member.id),
+    idResult.value,
   );
   return ok(buildOccasionView(occasion, invitees));
 }
 
 function resolvePatchRecurrence(
-  existing: OccasionRecurrence,
+  existing: Occasion,
   recurrence: "one_off" | "annual" | undefined,
   date: PlainDate | undefined,
-): OccasionRecurrence | undefined {
+): CustomOccasionRecurrence | undefined {
   if (recurrence === undefined && date === undefined) {
     return undefined;
   }
-  const nextKind = recurrence ?? existing.kind;
+  const existingKind = existing.kind === "one_off" ? "one_off" : "annual";
+  const nextKind = recurrence ?? existingKind;
   const nextDate = date ?? existing.date;
   return nextKind === "one_off"
     ? createOneOffRecurrence(nextDate)
@@ -1038,15 +1142,11 @@ function resolvePatchRecurrence(
 }
 
 function buildDomainOccasionPatch(
-  existing: Occasion,
   parsed: ParsedUpdateInput,
+  existing: Occasion,
   resolvedAudience: ConfigurableOccasionAudience | undefined,
 ): OccasionPatch {
-  const nextRecurrence = resolvePatchRecurrence(
-    existing.recurrence,
-    parsed.recurrence,
-    parsed.date,
-  );
+  const nextRecurrence = resolvePatchRecurrence(existing, parsed.recurrence, parsed.date);
 
   return {
     ...(parsed.title !== undefined ? { title: parsed.title } : {}),
@@ -1055,20 +1155,11 @@ function buildDomainOccasionPatch(
     ...(parsed.localTime !== undefined ? { localTime: parsed.localTime } : {}),
     ...(parsed.leadDays !== undefined ? { leadDays: parsed.leadDays } : {}),
     ...(resolvedAudience !== undefined ? { audience: resolvedAudience } : {}),
-    ...(parsed.links !== undefined
-      ? { links: mergeOccasionLinks(existing.links, parsed.links) }
-      : {}),
+    ...(parsed.links !== undefined ? { links: parsed.links } : {}),
   };
 }
 
-function mapDomainUpdateError(
-  error:
-    | "NOT_HOST"
-    | "OCCASION_CANCELLED"
-    | "DEFAULT_BIRTHDAY_MUST_BE_ANNUAL"
-    | "DEFAULT_BIRTHDAY_DATE_MANAGED_BY_PROFILE"
-    | "PAUSED_OCCASION_MUST_BE_ANNUAL",
-): UpdateOccasionError {
+function mapDomainUpdateError(error: DomainUpdateOccasionError): UpdateOccasionError {
   switch (error) {
     case "NOT_HOST":
       return { kind: "OCCASION_NOT_FOUND" };
@@ -1083,6 +1174,13 @@ function mapDomainUpdateError(
   }
 }
 
+function isUpcomingOccasion(occasion: Occasion, todayInHostTimezone: PlainDate): boolean {
+  if (occasion.lifecycle.status === "cancelled") {
+    return false;
+  }
+  return occasion.kind !== "one_off" || occasion.date >= todayInHostTimezone;
+}
+
 async function persistUpdatedOccasionInTx(
   tx: DatabaseTransaction,
   updated: Occasion,
@@ -1094,8 +1192,8 @@ async function persistUpdatedOccasionInTx(
     .set({
       title: updated.title,
       message: updated.message ?? null,
-      recurrenceKind: updated.recurrence.kind,
-      occasionDate: updated.recurrence.date,
+      ...recurrenceColumns(updated),
+      occasionDate: updated.date,
       localTime: updated.localTime ?? null,
       leadDays: updated.leadDays,
       audienceKind: audienceKindColumn(updated.audience),
@@ -1123,6 +1221,43 @@ async function persistUpdatedOccasionInTx(
   }
 }
 
+function validatePreservedAudienceForScheduleChange(
+  updated: Occasion,
+  scheduleChanged: boolean,
+  audienceProvided: boolean,
+  todayInHostTimezone: PlainDate,
+  acceptedFriends: ReadonlySet<MemberId>,
+): Result<
+  void,
+  {
+    readonly kind: "VALIDATION_FAILED";
+    readonly fields: NonEmptyArray<OccasionFieldValidationError>;
+  }
+> {
+  if (
+    audienceProvided ||
+    !scheduleChanged ||
+    updated.audience.kind !== "selected_friends" ||
+    !isUpcomingOccasion(updated, todayInHostTimezone)
+  ) {
+    return ok(undefined);
+  }
+
+  const revalidated = createSelectedFriendsAudience(
+    updated.audience.inviteeIds,
+    updated.hostId,
+    acceptedFriends,
+  );
+  if (!revalidated.ok) {
+    return err({
+      kind: "VALIDATION_FAILED",
+      fields: [{ field: "audience.inviteeIds", code: revalidated.error }],
+    });
+  }
+
+  return ok(undefined);
+}
+
 async function updateOccasion(
   deps: OccasionServiceDeps,
   hostId: MemberId,
@@ -1141,33 +1276,35 @@ async function updateOccasion(
 
   const now = deps.clock.now();
   const nowDate = new Date(toEpochMs(now));
+  const scheduleChanged = parsed.value.date !== undefined || parsed.value.recurrence !== undefined;
+  const needsFriendLock =
+    parsed.value.audience?.kind === "selected_friends" ||
+    (parsed.value.audience === undefined && scheduleChanged);
 
   return deps.db.db.transaction(async (tx) => {
-    const rows = await tx
-      .select()
-      .from(occasions)
-      .where(and(eq(occasions.id, idResult.value), eq(occasions.hostId, hostId)))
-      .for("update")
-      .limit(1);
+    // Lock friendships FOR SHARE before locking occasions FOR UPDATE so concurrent
+    // unfriends (which lock friendships FOR UPDATE -> occasions FOR UPDATE) cannot deadlock.
+    const acceptedFriends = needsFriendLock
+      ? await lockAcceptedFriendIdsInTx(
+          tx,
+          hostId,
+          parsed.value.audience?.kind === "selected_friends"
+            ? parsed.value.audience.inviteeIds
+            : undefined,
+        )
+      : new Set<MemberId>();
 
-    const row = rows[0];
-    if (row === undefined) {
+    const locked = await lockAndHydrateOccasionInTx(tx, hostId, idResult.value);
+    if (locked === undefined) {
       return err({ kind: "OCCASION_NOT_FOUND" as const });
     }
 
-    const existingInviteesMap = await fetchInviteesByOccasionId(tx, [idResult.value]);
-    const existingInvitees = existingInviteesMap.get(idResult.value) ?? [];
-    const existing = hydrateOccasion(
-      row,
-      existingInvitees.map((member) => member.id),
-    );
-
     let resolvedAudience: ConfigurableOccasionAudience | undefined;
     if (parsed.value.audience !== undefined) {
-      const audienceResult = await resolveConfigurableAudienceInTx(
-        tx,
+      const audienceResult = validateAudienceWithFriends(
         hostId,
         parsed.value.audience,
+        acceptedFriends,
       );
       if (!audienceResult.ok) {
         return audienceResult;
@@ -1175,10 +1312,24 @@ async function updateOccasion(
       resolvedAudience = audienceResult.value;
     }
 
-    const domainPatch = buildDomainOccasionPatch(existing, parsed.value, resolvedAudience);
-    const updated = updateOccasionDomain(existing, hostId, domainPatch, now);
+    const domainPatch = buildDomainOccasionPatch(parsed.value, locked.occasion, resolvedAudience);
+    const updated = updateOccasionDomain(locked.occasion, hostId, domainPatch, now);
     if (!updated.ok) {
       return err(mapDomainUpdateError(updated.error));
+    }
+
+    if (scheduleChanged && resolvedAudience === undefined) {
+      const hostTimezone = await fetchMemberTimezoneInTx(tx, hostId);
+      const preservedCheck = validatePreservedAudienceForScheduleChange(
+        updated.value,
+        scheduleChanged,
+        false,
+        toPlainDateInTimezone(now, hostTimezone),
+        acceptedFriends,
+      );
+      if (!preservedCheck.ok) {
+        return preservedCheck;
+      }
     }
 
     await persistUpdatedOccasionInTx(tx, updated.value, resolvedAudience !== undefined, nowDate);
@@ -1188,45 +1339,31 @@ async function updateOccasion(
   });
 }
 
-async function runLifecycleTransition<TError>(
+type CommonOccasionLookupError =
+  | { readonly kind: "INVALID_OCCASION_ID"; readonly code: OccasionIdError }
+  | { readonly kind: "OCCASION_NOT_FOUND" };
+
+async function runLifecycleTransition<TTransitionError>(
   deps: OccasionServiceDeps,
-  params: {
-    readonly hostId: MemberId;
-    readonly rawOccasionId: string;
-    readonly invalidIdError: (code: OccasionIdError) => TError;
-    readonly notFoundError: () => TError;
-    readonly apply: (existing: Occasion, now: UtcTimestamp) => Result<Occasion, TError>;
-  },
-): Promise<Result<OccasionView, TError>> {
-  const idResult = createOccasionId(params.rawOccasionId);
+  hostId: MemberId,
+  rawOccasionId: string,
+  apply: (existing: Occasion, now: UtcTimestamp) => Result<Occasion, TTransitionError>,
+): Promise<Result<OccasionView, CommonOccasionLookupError | TTransitionError>> {
+  const idResult = createOccasionId(rawOccasionId);
   if (!idResult.ok) {
-    return err(params.invalidIdError(idResult.error));
+    return err({ kind: "INVALID_OCCASION_ID", code: idResult.error });
   }
 
   const now = deps.clock.now();
   const nowDate = new Date(toEpochMs(now));
 
   return deps.db.db.transaction(async (tx) => {
-    const rows = await tx
-      .select()
-      .from(occasions)
-      .where(and(eq(occasions.id, idResult.value), eq(occasions.hostId, params.hostId)))
-      .for("update")
-      .limit(1);
-
-    const row = rows[0];
-    if (row === undefined) {
-      return err(params.notFoundError());
+    const locked = await lockAndHydrateOccasionInTx(tx, hostId, idResult.value);
+    if (locked === undefined) {
+      return err({ kind: "OCCASION_NOT_FOUND" as const });
     }
 
-    const inviteesMap = await fetchInviteesByOccasionId(tx, [idResult.value]);
-    const invitees = inviteesMap.get(idResult.value) ?? [];
-    const existing = hydrateOccasion(
-      row,
-      invitees.map((member) => member.id),
-    );
-
-    const transitioned = params.apply(existing, now);
+    const transitioned = apply(locked.occasion, now);
     if (!transitioned.ok) {
       return transitioned;
     }
@@ -1239,7 +1376,7 @@ async function runLifecycleTransition<TError>(
       })
       .where(eq(occasions.id, transitioned.value.id));
 
-    return ok(buildOccasionView(transitioned.value, invitees));
+    return ok(buildOccasionView(transitioned.value, locked.invitees));
   });
 }
 
@@ -1248,12 +1385,11 @@ function pauseOccasion(
   hostId: MemberId,
   rawOccasionId: string,
 ): Promise<Result<OccasionView, PauseOccasionServiceError>> {
-  return runLifecycleTransition<PauseOccasionServiceError>(deps, {
+  return runLifecycleTransition<PauseOccasionServiceError>(
+    deps,
     hostId,
     rawOccasionId,
-    invalidIdError: (code) => ({ kind: "INVALID_OCCASION_ID", code }),
-    notFoundError: () => ({ kind: "OCCASION_NOT_FOUND" }),
-    apply: (existing, now) => {
+    (existing, now) => {
       const result = pauseOccasionDomain(existing, hostId, now);
       if (!result.ok) {
         switch (result.error) {
@@ -1269,7 +1405,7 @@ function pauseOccasion(
       }
       return result;
     },
-  });
+  );
 }
 
 function resumeOccasion(
@@ -1277,12 +1413,11 @@ function resumeOccasion(
   hostId: MemberId,
   rawOccasionId: string,
 ): Promise<Result<OccasionView, ResumeOccasionServiceError>> {
-  return runLifecycleTransition<ResumeOccasionServiceError>(deps, {
+  return runLifecycleTransition<ResumeOccasionServiceError>(
+    deps,
     hostId,
     rawOccasionId,
-    invalidIdError: (code) => ({ kind: "INVALID_OCCASION_ID", code }),
-    notFoundError: () => ({ kind: "OCCASION_NOT_FOUND" }),
-    apply: (existing, now) => {
+    (existing, now) => {
       const result = resumeOccasionDomain(existing, hostId, now);
       if (!result.ok) {
         switch (result.error) {
@@ -1298,7 +1433,7 @@ function resumeOccasion(
       }
       return result;
     },
-  });
+  );
 }
 
 function cancelOccasion(
@@ -1306,12 +1441,11 @@ function cancelOccasion(
   hostId: MemberId,
   rawOccasionId: string,
 ): Promise<Result<OccasionView, CancelOccasionServiceError>> {
-  return runLifecycleTransition<CancelOccasionServiceError>(deps, {
+  return runLifecycleTransition<CancelOccasionServiceError>(
+    deps,
     hostId,
     rawOccasionId,
-    invalidIdError: (code) => ({ kind: "INVALID_OCCASION_ID", code }),
-    notFoundError: () => ({ kind: "OCCASION_NOT_FOUND" }),
-    apply: (existing, now) => {
+    (existing, now) => {
       const result = cancelOccasionDomain(existing, hostId, now);
       if (!result.ok) {
         switch (result.error) {
@@ -1325,7 +1459,7 @@ function cancelOccasion(
       }
       return result;
     },
-  });
+  );
 }
 
 async function deleteOccasion(
@@ -1339,31 +1473,27 @@ async function deleteOccasion(
   }
 
   return deps.db.db.transaction(async (tx) => {
-    const rows = await tx
-      .select()
-      .from(occasions)
-      .where(and(eq(occasions.id, idResult.value), eq(occasions.hostId, hostId)))
-      .for("update")
-      .limit(1);
-
-    const row = rows[0];
-    if (row === undefined) {
+    const locked = await lockAndHydrateOccasionInTx(tx, hostId, idResult.value);
+    if (locked === undefined) {
       return err({ kind: "OCCASION_NOT_FOUND" as const });
     }
 
-    const sentDispatches = await tx
+    const activeOrSentDispatches = await tx
       .select({ id: occasionReminderDispatches.id })
       .from(occasionReminderDispatches)
       .where(
         and(
           eq(occasionReminderDispatches.occasionId, idResult.value),
-          eq(occasionReminderDispatches.status, "sent"),
+          inArray(occasionReminderDispatches.status, ["pending", "sent"]),
         ),
       )
       .limit(1);
 
-    const occasion = hydrateOccasion(row, []);
-    const validated = validateDeleteOccasion(occasion, hostId, sentDispatches.length > 0);
+    const validated = validateDeleteOccasion(
+      locked.occasion,
+      hostId,
+      activeOrSentDispatches.length > 0,
+    );
     if (!validated.ok) {
       switch (validated.error) {
         case "NOT_HOST":
@@ -1400,6 +1530,7 @@ async function removeInviteeFromUpcomingOccasionsInTx(
         ),
       ),
     )
+    .orderBy(asc(occasions.id))
     .for("update");
 
   if (upcomingRows.length === 0) {
@@ -1415,14 +1546,6 @@ async function removeInviteeFromUpcomingOccasionsInTx(
       eq(occasionInvitees.memberId, inviteeId),
     ),
   );
-}
-
-function parseMemberTimezoneOrThrow(rawTimezone: string, memberId: string): IanaTimezone {
-  const parsed = createIanaTimezone(rawTimezone);
-  if (!parsed.ok) {
-    throw new Error(`Corrupt persisted member timezone for ${memberId}: ${rawTimezone}`);
-  }
-  return parsed.value;
 }
 
 export function createOccasionUnfriendCleanupHook(deps: {

@@ -1,7 +1,14 @@
 import * as fc from "fast-check";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type { FriendshipId } from "./friendship";
-import { createDisplayName, createMemberId, type DisplayName, type MemberId } from "./member";
+import {
+  createBirthdate,
+  createDisplayName,
+  createMemberId,
+  type Birthdate,
+  type DisplayName,
+  type MemberId,
+} from "./member";
 import type { MemoryId } from "./memory";
 import {
   cancelOccasion,
@@ -34,15 +41,16 @@ import {
   syncDefaultBirthdayDate,
   updateOccasion,
   validateDeleteOccasion,
+  type DefaultBirthdayOccasion,
   type LeadDays,
   type OccasionAudience,
   type OccasionId,
   type OccasionMessage,
   type OccasionTitle,
+  type OneOffOccasion,
   type SafeHttpUrl,
   type SelectedFriendsAudience,
 } from "./occasion";
-import { createBirthdate, type Birthdate } from "./member";
 import {
   createLocalTime,
   createPlainDate,
@@ -171,18 +179,67 @@ describe("OccasionTitle", () => {
     expectTypeOf<string>().not.toExtend<OccasionTitle>();
   });
 
-  it("satisfies bounded length and canonicalization idempotence for arbitrary strings", async () => {
+  it("matches exact acceptance/rejection bounds and canonicalization idempotence across arbitrary inputs", async () => {
+    const printableChar = fc
+      .integer({ min: 0x20, max: 0x7e })
+      .map((code) => String.fromCharCode(code));
+    const validTitleBody = fc
+      .string({ unit: printableChar, minLength: 1, maxLength: MAX_OCCASION_TITLE_LENGTH })
+      .filter((s) => s.trim().length > 0);
+    const overlongTitle = fc.string({
+      unit: fc.constantFrom("a", "b", "c", "1", "2"),
+      minLength: MAX_OCCASION_TITLE_LENGTH + 1,
+      maxLength: MAX_OCCASION_TITLE_LENGTH + 40,
+    });
+
+    await fc.assert(
+      fc.property(
+        fc.tuple(
+          fc.string({ unit: fc.constant(" "), maxLength: 3 }),
+          validTitleBody,
+          fc.string({ unit: fc.constant(" "), maxLength: 3 }),
+        ),
+        ([lead, body, trail]) => {
+          const result = createOccasionTitle(`${lead}${body}${trail}`);
+          expect(result.ok).toBe(true);
+          if (result.ok) {
+            expect(result.value).toBe(body.trim());
+            expect(result.value.length).toBeGreaterThanOrEqual(1);
+            expect(result.value.length).toBeLessThanOrEqual(MAX_OCCASION_TITLE_LENGTH);
+            expect(createOccasionTitle(result.value)).toEqual(result);
+          }
+        },
+      ),
+    );
+
+    await fc.assert(
+      fc.property(overlongTitle, (raw) => {
+        expect(createOccasionTitle(raw)).toEqual({ ok: false, error: "TOO_LONG" });
+      }),
+    );
+
     await fc.assert(
       fc.property(fc.string({ maxLength: 140 }), (raw) => {
-        const result = createOccasionTitle(raw);
-        if (!result.ok) {
-          return true;
+        let hasForbiddenControl = false;
+        for (let i = 0; i < raw.length; i += 1) {
+          const code = raw.charCodeAt(i);
+          if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+            hasForbiddenControl = true;
+            break;
+          }
         }
-        expect(result.value.length).toBeGreaterThanOrEqual(1);
-        expect(result.value.length).toBeLessThanOrEqual(MAX_OCCASION_TITLE_LENGTH);
-        expect(result.value).toBe(result.value.trim());
-        expect(createOccasionTitle(result.value)).toEqual(result);
-        return true;
+        const trimmed = raw.trim();
+        const expectedValid =
+          !hasForbiddenControl &&
+          trimmed.length >= 1 &&
+          trimmed.length <= MAX_OCCASION_TITLE_LENGTH;
+        const result = createOccasionTitle(raw);
+
+        expect(result.ok).toBe(expectedValid);
+        if (result.ok) {
+          expect(result.value).toBe(trimmed);
+          expect(createOccasionTitle(result.value)).toEqual(result);
+        }
       }),
     );
   });
@@ -318,8 +375,22 @@ describe("SafeHttpUrl", () => {
     expectTypeOf<string>().not.toExtend<SafeHttpUrl>();
   });
 
-  it("only accepts canonical http(s) URLs and is idempotent under arbitrary inputs", async () => {
-    const schemeArbitrary = fc.constantFrom(
+  it("accepts generated http(s) URLs idempotently and rejects all non-http(s) schemes", async () => {
+    await fc.assert(
+      fc.property(fc.webUrl({ validSchemes: ["http", "https"] }), (candidate) => {
+        const result = createSafeHttpUrl(candidate);
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.value.length).toBeLessThanOrEqual(MAX_SAFE_HTTP_URL_LENGTH);
+          expect(result.value.startsWith("http://") || result.value.startsWith("https://")).toBe(
+            true,
+          );
+          expect(createSafeHttpUrl(result.value)).toEqual(result);
+        }
+      }),
+    );
+
+    const forbiddenSchemes = fc.constantFrom(
       "javascript",
       "data",
       "file",
@@ -329,27 +400,20 @@ describe("SafeHttpUrl", () => {
       "ws",
       "wss",
     );
-    const nonHttpUrlArbitrary = fc
-      .tuple(schemeArbitrary, fc.string({ minLength: 1, maxLength: 40 }))
-      .map(([scheme, rest]) => `${scheme}:${rest}`);
+    const safeSuffix = fc.string({
+      unit: fc.constantFrom("a", "b", "c", "1", "/", ":", ".", "-", "_"),
+      minLength: 1,
+      maxLength: 30,
+    });
 
     await fc.assert(
-      fc.property(
-        fc.oneof(fc.webUrl(), nonHttpUrlArbitrary, fc.string({ maxLength: 120 })),
-        (candidate) => {
-          const result = createSafeHttpUrl(candidate);
-          if (!result.ok) {
-            return true;
-          }
-
-          expect(result.value.length).toBeLessThanOrEqual(MAX_SAFE_HTTP_URL_LENGTH);
-          expect(result.value.startsWith("http://") || result.value.startsWith("https://")).toBe(
-            true,
-          );
-          expect(createSafeHttpUrl(result.value)).toEqual(result);
-          return true;
-        },
-      ),
+      fc.property(fc.tuple(forbiddenSchemes, safeSuffix), ([scheme, rest]) => {
+        const result = createSafeHttpUrl(`${scheme}:${rest}`);
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(["UNSUPPORTED_SCHEME", "INVALID_URL"]).toContain(result.error);
+        }
+      }),
     );
   });
 });
@@ -385,6 +449,13 @@ describe("OccasionAudience", () => {
 });
 
 describe("Default Birthday and Occasion lifecycle state machine", () => {
+  it("makes paused one-off and cancelled default birthday unrepresentable at compile time", () => {
+    expectTypeOf<OneOffOccasion["lifecycle"]["status"]>().toEqualTypeOf<"active" | "cancelled">();
+    expectTypeOf<DefaultBirthdayOccasion["lifecycle"]["status"]>().toEqualTypeOf<
+      "active" | "paused"
+    >();
+  });
+
   it("creates an Active annual default Birthday with AllFriends and leadDays 7 and syncs birthdate", () => {
     const birthday = createDefaultBirthdayOccasion({
       id: generateOccasionId(),
@@ -394,21 +465,15 @@ describe("Default Birthday and Occasion lifecycle state machine", () => {
       now: T1,
     });
 
-    expect(birthday.recurrence).toEqual({
-      kind: "annual",
-      date: "1995-05-10",
-      isDefaultBirthday: true,
-    });
+    expect(birthday.kind).toBe("default_birthday");
+    expect(birthday.date).toBe("1995-05-10");
     expect(birthday.audience).toEqual({ kind: "all_friends" });
     expect(birthday.leadDays).toBe(7);
     expect(birthday.lifecycle).toEqual(createActiveOccasionState());
 
     const synced = syncDefaultBirthdayDate(birthday, mustBirthdate("1996-02-29"), T2);
-    expect(synced.recurrence).toEqual({
-      kind: "annual",
-      date: "1996-02-29",
-      isDefaultBirthday: true,
-    });
+    expect(synced.kind).toBe("default_birthday");
+    expect(synced.date).toBe("1996-02-29");
     expect(synced.updatedAt).toBe(T2);
 
     expect(validateDeleteOccasion(synced, ALICE_ID, false)).toEqual({
@@ -564,10 +629,7 @@ describe("Default Birthday and Occasion lifecycle state machine", () => {
     }
     expect(edited.value.title).toBe("Alice's Birthday Dinner");
     expect(edited.value.leadDays).toBe(14);
-    expect(edited.value.recurrence).toEqual({
-      kind: "annual",
-      date: "1995-05-10",
-      isDefaultBirthday: true,
-    });
+    expect(edited.value.kind).toBe("default_birthday");
+    expect(edited.value.date).toBe("1995-05-10");
   });
 });

@@ -26,10 +26,9 @@ import {
   type PlainPassword,
   type PlainPasswordError,
 } from "../domain/member";
-import { createDefaultBirthdayOccasion, generateOccasionId } from "../domain/occasion";
 import type { DatabaseClient } from "../infrastructure/db/client";
 import { extractPgUniqueConstraint } from "../infrastructure/db/pg-errors";
-import { emailVerificationTokens, members, occasions, sessions } from "../infrastructure/db/schema";
+import { emailVerificationTokens, members, sessions } from "../infrastructure/db/schema";
 import {
   equalizePasswordTiming,
   hashPassword,
@@ -57,6 +56,7 @@ import {
   type Seconds,
   type UtcTimestamp,
 } from "../shared/time";
+import { provisionDefaultBirthdayInTx, syncDefaultBirthdayDateInTx } from "./occasion";
 import type { Clock, EmailSender } from "./ports";
 
 function mustSeconds(value: number): Seconds {
@@ -406,43 +406,6 @@ type PersistNewMemberParams = {
   readonly now: UtcTimestamp;
 };
 
-function buildDefaultBirthdayRow(
-  memberId: Member["id"],
-  validated: ValidatedSignupInput,
-  now: UtcTimestamp,
-  nowDate: Date,
-) {
-  const birthday = createDefaultBirthdayOccasion({
-    id: generateOccasionId(),
-    hostId: memberId,
-    displayName: validated.displayName,
-    birthdate: validated.birthdate,
-    now,
-  });
-
-  return {
-    id: birthday.id,
-    hostId: birthday.hostId,
-    title: birthday.title,
-    message: null,
-    recurrenceKind: birthday.recurrence.kind,
-    occasionDate: birthday.recurrence.date,
-    localTime: null,
-    leadDays: birthday.leadDays,
-    isDefaultBirthday: true,
-    audienceKind: birthday.audience.kind,
-    facebookUrl: null,
-    websiteUrl: null,
-    googleMapsUrl: null,
-    externalSignupUrl: null,
-    status: birthday.lifecycle.status,
-    pausedAt: null,
-    cancelledAt: null,
-    createdAt: nowDate,
-    updatedAt: nowDate,
-  };
-}
-
 async function persistNewMemberAccount(
   db: DatabaseClient,
   params: PersistNewMemberParams,
@@ -457,12 +420,6 @@ async function persistNewMemberAccount(
   const sessionExpiresDate = new Date(toEpochMs(addDurationOrThrow(params.now, SESSION_TTL_MS)));
   const verificationExpiresDate = new Date(
     toEpochMs(addDurationOrThrow(params.now, VERIFICATION_TOKEN_TTL_MS)),
-  );
-  const defaultBirthdayRow = buildDefaultBirthdayRow(
-    params.memberId,
-    params.validated,
-    params.now,
-    nowDate,
   );
 
   try {
@@ -480,7 +437,12 @@ async function persistNewMemberAccount(
         updatedAt: nowDate,
       });
 
-      await tx.insert(occasions).values(defaultBirthdayRow);
+      await provisionDefaultBirthdayInTx(tx, {
+        hostId: params.memberId,
+        displayName,
+        birthdate,
+        now: params.now,
+      });
 
       await tx.insert(sessions).values({
         id: randomUUID(),
@@ -852,10 +814,11 @@ async function updateMemberProfile(
     }
 
     if (birthdate !== undefined) {
-      await tx
-        .update(occasions)
-        .set({ occasionDate: birthdate, updatedAt: nowDate })
-        .where(and(eq(occasions.hostId, member.id), eq(occasions.isDefaultBirthday, true)));
+      await syncDefaultBirthdayDateInTx(tx, {
+        hostId: member.id,
+        birthdate,
+        now,
+      });
     }
 
     return row;

@@ -19,6 +19,7 @@ CREATE TABLE "occasion_reminder_dispatches" (
 	"updated_at" timestamp with time zone NOT NULL,
 	CONSTRAINT "occasion_reminder_dispatches_unique_recipient_occurrence" UNIQUE("occasion_id","occurrence_year","recipient_member_id"),
 	CONSTRAINT "occasion_reminder_dispatches_status_check" CHECK ("occasion_reminder_dispatches"."status" IN ('pending', 'sent', 'failed')),
+	CONSTRAINT "occasion_reminder_dispatches_status_timestamps_check" CHECK (("occasion_reminder_dispatches"."status" = 'pending' AND "occasion_reminder_dispatches"."sent_at" IS NULL AND "occasion_reminder_dispatches"."failed_at" IS NULL) OR ("occasion_reminder_dispatches"."status" = 'sent' AND "occasion_reminder_dispatches"."sent_at" IS NOT NULL AND "occasion_reminder_dispatches"."failed_at" IS NULL) OR ("occasion_reminder_dispatches"."status" = 'failed' AND "occasion_reminder_dispatches"."sent_at" IS NULL AND "occasion_reminder_dispatches"."failed_at" IS NOT NULL)),
 	CONSTRAINT "occasion_reminder_dispatches_year_check" CHECK ("occasion_reminder_dispatches"."occurrence_year" >= 1 AND "occasion_reminder_dispatches"."occurrence_year" <= 9999)
 );
 --> statement-breakpoint

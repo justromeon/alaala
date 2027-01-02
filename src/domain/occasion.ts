@@ -5,7 +5,14 @@ import {
 } from "../shared/constrained-text";
 import { fromArray, type NonEmptyArray } from "../shared/non-empty";
 import { err, ok, type Result } from "../shared/result";
-import { createPlainDate, type LocalTime, type PlainDate, type UtcTimestamp } from "../shared/time";
+import {
+  createLocalTime,
+  createPlainDate,
+  type LocalTime,
+  type LocalTimeError,
+  type PlainDate,
+  type UtcTimestamp,
+} from "../shared/time";
 import { createUuidIdFactory } from "../shared/uuid-id";
 import type { Birthdate, DisplayName, MemberId } from "./member";
 
@@ -69,6 +76,19 @@ export function parseOptionalOccasionMessage(
   }
 
   return parsed;
+}
+
+export function parseOptionalLocalTime(
+  raw: string | null | undefined,
+): Result<LocalTime | undefined, LocalTimeError> {
+  if (raw === undefined || raw === null) {
+    return ok(undefined);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return ok(undefined);
+  }
+  return createLocalTime(trimmed);
 }
 
 export type LeadDays = Brand<number, "LeadDays">;
@@ -181,25 +201,34 @@ export const EMPTY_OCCASION_LINKS: OccasionLinks = {
   externalSignupUrl: undefined,
 };
 
+export type OptionalFieldPatch<T> =
+  { readonly kind: "set"; readonly value: T } | { readonly kind: "clear" };
+
+export type OccasionLinksPatch = {
+  readonly facebookUrl?: OptionalFieldPatch<SafeHttpUrl>;
+  readonly websiteUrl?: OptionalFieldPatch<SafeHttpUrl>;
+  readonly googleMapsUrl?: OptionalFieldPatch<SafeHttpUrl>;
+  readonly externalSignupUrl?: OptionalFieldPatch<SafeHttpUrl>;
+};
+
 export type OneOffRecurrence = {
   readonly kind: "one_off";
   readonly date: PlainDate;
 };
 
-export type AnnualRecurrence = {
+export type CustomAnnualRecurrence = {
   readonly kind: "annual";
   readonly date: PlainDate;
-  readonly isDefaultBirthday: boolean;
 };
 
-export type OccasionRecurrence = OneOffRecurrence | AnnualRecurrence;
+export type CustomOccasionRecurrence = OneOffRecurrence | CustomAnnualRecurrence;
 
 export function createOneOffRecurrence(date: PlainDate): OneOffRecurrence {
   return { kind: "one_off", date };
 }
 
-export function createAnnualRecurrence(date: PlainDate): AnnualRecurrence {
-  return { kind: "annual", date, isDefaultBirthday: false };
+export function createAnnualRecurrence(date: PlainDate): CustomAnnualRecurrence {
+  return { kind: "annual", date };
 }
 
 export type AllFriendsAudience = {
@@ -267,7 +296,11 @@ export type CancelledOccasionState = {
   readonly cancelledAt: UtcTimestamp;
 };
 
-export type OccasionLifecycle = ActiveOccasionState | PausedOccasionState | CancelledOccasionState;
+export type OneOffOccasionLifecycle = ActiveOccasionState | CancelledOccasionState;
+export type AnnualOccasionLifecycle =
+  ActiveOccasionState | PausedOccasionState | CancelledOccasionState;
+export type DefaultBirthdayOccasionLifecycle = ActiveOccasionState | PausedOccasionState;
+export type OccasionLifecycle = AnnualOccasionLifecycle;
 
 export function createActiveOccasionState(): ActiveOccasionState {
   return { status: "active" };
@@ -281,24 +314,48 @@ export function createCancelledOccasionState(cancelledAt: UtcTimestamp): Cancell
   return { status: "cancelled", cancelledAt };
 }
 
-export type Occasion = {
+type OccasionBase = {
   readonly id: OccasionId;
   readonly hostId: MemberId;
   readonly title: OccasionTitle;
   readonly message: OccasionMessage | undefined;
-  readonly recurrence: OccasionRecurrence;
+  readonly date: PlainDate;
   readonly localTime: LocalTime | undefined;
   readonly leadDays: LeadDays;
   readonly audience: OccasionAudience;
   readonly links: OccasionLinks;
-  readonly lifecycle: OccasionLifecycle;
   readonly createdAt: UtcTimestamp;
   readonly updatedAt: UtcTimestamp;
 };
 
-export type DefaultBirthdayOccasion = Omit<Occasion, "recurrence"> & {
-  readonly recurrence: AnnualRecurrence & { readonly isDefaultBirthday: true };
+export type OneOffOccasion = OccasionBase & {
+  readonly kind: "one_off";
+  readonly lifecycle: OneOffOccasionLifecycle;
 };
+
+export type CustomAnnualOccasion = OccasionBase & {
+  readonly kind: "annual";
+  readonly lifecycle: AnnualOccasionLifecycle;
+};
+
+export type DefaultBirthdayOccasion = OccasionBase & {
+  readonly kind: "default_birthday";
+  readonly lifecycle: DefaultBirthdayOccasionLifecycle;
+};
+
+export type Occasion = OneOffOccasion | CustomAnnualOccasion | DefaultBirthdayOccasion;
+
+export type PausedAnnualOccasion =
+  | (Omit<CustomAnnualOccasion, "lifecycle"> & { readonly lifecycle: PausedOccasionState })
+  | (Omit<DefaultBirthdayOccasion, "lifecycle"> & { readonly lifecycle: PausedOccasionState });
+
+export type ActiveAnnualOccasion =
+  | (Omit<CustomAnnualOccasion, "lifecycle"> & { readonly lifecycle: ActiveOccasionState })
+  | (Omit<DefaultBirthdayOccasion, "lifecycle"> & { readonly lifecycle: ActiveOccasionState });
+
+export type CancelledCustomOccasion =
+  | (Omit<OneOffOccasion, "lifecycle"> & { readonly lifecycle: CancelledOccasionState })
+  | (Omit<CustomAnnualOccasion, "lifecycle"> & { readonly lifecycle: CancelledOccasionState });
 
 export type CreateDefaultBirthdayOccasionInput = {
   readonly id: OccasionId;
@@ -320,15 +377,12 @@ export function createDefaultBirthdayOccasion(
   input: CreateDefaultBirthdayOccasionInput,
 ): DefaultBirthdayOccasion {
   return {
+    kind: "default_birthday",
     id: input.id,
     hostId: input.hostId,
     title: createDefaultBirthdayTitle(input.displayName),
     message: undefined,
-    recurrence: {
-      kind: "annual",
-      date: birthdateToPlainDate(input.birthdate),
-      isDefaultBirthday: true,
-    },
+    date: birthdateToPlainDate(input.birthdate),
     localTime: undefined,
     leadDays: DEFAULT_BIRTHDAY_LEAD_DAYS_VALUE,
     audience: { kind: "all_friends" },
@@ -346,11 +400,7 @@ export function syncDefaultBirthdayDate(
 ): DefaultBirthdayOccasion {
   return {
     ...occasion,
-    recurrence: {
-      kind: "annual",
-      date: birthdateToPlainDate(birthdate),
-      isDefaultBirthday: true,
-    },
+    date: birthdateToPlainDate(birthdate),
     updatedAt,
   };
 }
@@ -360,7 +410,7 @@ export type CreateOccasionInput = {
   readonly hostId: MemberId;
   readonly title: OccasionTitle;
   readonly message: OccasionMessage | undefined;
-  readonly recurrence: OneOffRecurrence | AnnualRecurrence;
+  readonly recurrence: CustomOccasionRecurrence;
   readonly localTime: LocalTime | undefined;
   readonly leadDays: LeadDays;
   readonly audience: ConfigurableOccasionAudience;
@@ -368,43 +418,45 @@ export type CreateOccasionInput = {
   readonly now: UtcTimestamp;
 };
 
-export function createOccasion(input: CreateOccasionInput): Occasion {
-  const recurrence: OccasionRecurrence =
-    input.recurrence.kind === "one_off"
-      ? createOneOffRecurrence(input.recurrence.date)
-      : createAnnualRecurrence(input.recurrence.date);
-
-  return {
+export function createOccasion(input: CreateOccasionInput): OneOffOccasion | CustomAnnualOccasion {
+  const base: OccasionBase = {
     id: input.id,
     hostId: input.hostId,
     title: input.title,
     message: input.message,
-    recurrence,
+    date: input.recurrence.date,
     localTime: input.localTime,
     leadDays: input.leadDays,
     audience: input.audience,
     links: input.links,
-    lifecycle: createActiveOccasionState(),
     createdAt: input.now,
     updatedAt: input.now,
   };
-}
 
-export function isDefaultBirthdayOccasion(occasion: Occasion): boolean {
-  return occasion.recurrence.kind === "annual" && occasion.recurrence.isDefaultBirthday;
+  switch (input.recurrence.kind) {
+    case "one_off":
+      return {
+        ...base,
+        kind: "one_off",
+        lifecycle: createActiveOccasionState(),
+      };
+    case "annual":
+      return {
+        ...base,
+        kind: "annual",
+        lifecycle: createActiveOccasionState(),
+      };
+  }
 }
-
-export type OptionalFieldPatch<T> =
-  { readonly kind: "set"; readonly value: T } | { readonly kind: "clear" };
 
 export type OccasionPatch = {
   readonly title?: OccasionTitle;
   readonly message?: OptionalFieldPatch<OccasionMessage>;
-  readonly recurrence?: OneOffRecurrence | AnnualRecurrence;
+  readonly recurrence?: CustomOccasionRecurrence;
   readonly localTime?: OptionalFieldPatch<LocalTime>;
   readonly leadDays?: LeadDays;
   readonly audience?: ConfigurableOccasionAudience;
-  readonly links?: OccasionLinks;
+  readonly links?: OccasionLinksPatch;
 };
 
 function applyOptionalFieldPatch<T>(
@@ -422,6 +474,21 @@ function applyOptionalFieldPatch<T>(
   }
 }
 
+function mergeOccasionLinks(
+  current: OccasionLinks,
+  patch: OccasionLinksPatch | undefined,
+): OccasionLinks {
+  if (patch === undefined) {
+    return current;
+  }
+  return {
+    facebookUrl: applyOptionalFieldPatch(current.facebookUrl, patch.facebookUrl),
+    websiteUrl: applyOptionalFieldPatch(current.websiteUrl, patch.websiteUrl),
+    googleMapsUrl: applyOptionalFieldPatch(current.googleMapsUrl, patch.googleMapsUrl),
+    externalSignupUrl: applyOptionalFieldPatch(current.externalSignupUrl, patch.externalSignupUrl),
+  };
+}
+
 export type UpdateOccasionError =
   | "NOT_HOST"
   | "OCCASION_CANCELLED"
@@ -429,33 +496,77 @@ export type UpdateOccasionError =
   | "DEFAULT_BIRTHDAY_DATE_MANAGED_BY_PROFILE"
   | "PAUSED_OCCASION_MUST_BE_ANNUAL";
 
-function resolveUpdatedRecurrence(
+function applyBaseFields(
   occasion: Occasion,
-  nextRecurrence: OneOffRecurrence | AnnualRecurrence | undefined,
-): Result<OccasionRecurrence, Exclude<UpdateOccasionError, "NOT_HOST" | "OCCASION_CANCELLED">> {
-  if (nextRecurrence === undefined) {
-    return ok(occasion.recurrence);
-  }
+  patch: OccasionPatch,
+  updatedAt: UtcTimestamp,
+): OccasionBase {
+  return {
+    id: occasion.id,
+    hostId: occasion.hostId,
+    title: patch.title ?? occasion.title,
+    message: applyOptionalFieldPatch(occasion.message, patch.message),
+    date: patch.recurrence?.date ?? occasion.date,
+    localTime: applyOptionalFieldPatch(occasion.localTime, patch.localTime),
+    leadDays: patch.leadDays ?? occasion.leadDays,
+    audience: patch.audience ?? occasion.audience,
+    links: mergeOccasionLinks(occasion.links, patch.links),
+    createdAt: occasion.createdAt,
+    updatedAt,
+  };
+}
 
-  if (isDefaultBirthdayOccasion(occasion)) {
-    if (nextRecurrence.kind !== "annual") {
+function updateDefaultBirthday(
+  occasion: DefaultBirthdayOccasion,
+  patch: OccasionPatch,
+  updatedAt: UtcTimestamp,
+): Result<DefaultBirthdayOccasion, UpdateOccasionError> {
+  if (patch.recurrence !== undefined) {
+    if (patch.recurrence.kind !== "annual") {
       return err("DEFAULT_BIRTHDAY_MUST_BE_ANNUAL");
     }
-    if (nextRecurrence.date !== occasion.recurrence.date) {
+    if (patch.recurrence.date !== occasion.date) {
       return err("DEFAULT_BIRTHDAY_DATE_MANAGED_BY_PROFILE");
     }
-    return ok(occasion.recurrence);
   }
 
-  if (occasion.lifecycle.status === "paused" && nextRecurrence.kind !== "annual") {
-    return err("PAUSED_OCCASION_MUST_BE_ANNUAL");
+  return ok({
+    ...applyBaseFields(occasion, patch, updatedAt),
+    date: occasion.date,
+    kind: "default_birthday",
+    lifecycle: occasion.lifecycle,
+  });
+}
+
+function updateCustomOccasion(
+  occasion: OneOffOccasion | CustomAnnualOccasion,
+  patch: OccasionPatch,
+  updatedAt: UtcTimestamp,
+): Result<OneOffOccasion | CustomAnnualOccasion, UpdateOccasionError> {
+  if (occasion.lifecycle.status === "cancelled") {
+    return err("OCCASION_CANCELLED");
   }
 
-  return ok(
-    nextRecurrence.kind === "one_off"
-      ? createOneOffRecurrence(nextRecurrence.date)
-      : createAnnualRecurrence(nextRecurrence.date),
-  );
+  const nextKind = patch.recurrence?.kind ?? occasion.kind;
+  const base = applyBaseFields(occasion, patch, updatedAt);
+
+  if (occasion.lifecycle.status === "paused") {
+    if (nextKind !== "annual") {
+      return err("PAUSED_OCCASION_MUST_BE_ANNUAL");
+    }
+    return ok({
+      ...base,
+      kind: "annual",
+      lifecycle: occasion.lifecycle,
+    });
+  }
+
+  switch (nextKind) {
+    case "one_off":
+      return ok({ ...base, kind: "one_off", lifecycle: occasion.lifecycle });
+    case "annual":
+      return ok({ ...base, kind: "annual", lifecycle: occasion.lifecycle });
+  }
 }
 
 export function updateOccasion(
@@ -468,44 +579,38 @@ export function updateOccasion(
     return err("NOT_HOST");
   }
 
-  if (occasion.lifecycle.status === "cancelled") {
-    return err("OCCASION_CANCELLED");
+  switch (occasion.kind) {
+    case "default_birthday":
+      return updateDefaultBirthday(occasion, patch, updatedAt);
+    case "one_off":
+    case "annual":
+      return updateCustomOccasion(occasion, patch, updatedAt);
   }
-
-  const nextRecurrence = resolveUpdatedRecurrence(occasion, patch.recurrence);
-  if (!nextRecurrence.ok) {
-    return nextRecurrence;
-  }
-
-  return ok({
-    ...occasion,
-    title: patch.title ?? occasion.title,
-    message: applyOptionalFieldPatch(occasion.message, patch.message),
-    recurrence: nextRecurrence.value,
-    localTime: applyOptionalFieldPatch(occasion.localTime, patch.localTime),
-    leadDays: patch.leadDays ?? occasion.leadDays,
-    audience: patch.audience ?? occasion.audience,
-    links: patch.links ?? occasion.links,
-    updatedAt,
-  });
 }
 
 export type PauseOccasionError =
   "NOT_HOST" | "ONLY_ANNUAL_CAN_BE_PAUSED" | "ALREADY_PAUSED" | "OCCASION_CANCELLED";
 
-export function pauseOccasion(
-  occasion: Occasion,
-  actorId: MemberId,
+function pauseDefaultBirthday(
+  occasion: DefaultBirthdayOccasion,
   pausedAt: UtcTimestamp,
-): Result<Occasion, PauseOccasionError> {
-  if (occasion.hostId !== actorId) {
-    return err("NOT_HOST");
+): Result<PausedAnnualOccasion, PauseOccasionError> {
+  switch (occasion.lifecycle.status) {
+    case "active":
+      return ok({
+        ...occasion,
+        lifecycle: createPausedOccasionState(pausedAt),
+        updatedAt: pausedAt,
+      });
+    case "paused":
+      return err("ALREADY_PAUSED");
   }
+}
 
-  if (occasion.recurrence.kind !== "annual") {
-    return err("ONLY_ANNUAL_CAN_BE_PAUSED");
-  }
-
+function pauseCustomAnnual(
+  occasion: CustomAnnualOccasion,
+  pausedAt: UtcTimestamp,
+): Result<PausedAnnualOccasion, PauseOccasionError> {
   switch (occasion.lifecycle.status) {
     case "active":
       return ok({
@@ -520,22 +625,48 @@ export function pauseOccasion(
   }
 }
 
-export type ResumeOccasionError =
-  "NOT_HOST" | "ONLY_ANNUAL_CAN_BE_RESUMED" | "NOT_PAUSED" | "OCCASION_CANCELLED";
-
-export function resumeOccasion(
+export function pauseOccasion(
   occasion: Occasion,
   actorId: MemberId,
-  resumedAt: UtcTimestamp,
-): Result<Occasion, ResumeOccasionError> {
+  pausedAt: UtcTimestamp,
+): Result<PausedAnnualOccasion, PauseOccasionError> {
   if (occasion.hostId !== actorId) {
     return err("NOT_HOST");
   }
 
-  if (occasion.recurrence.kind !== "annual") {
-    return err("ONLY_ANNUAL_CAN_BE_RESUMED");
+  switch (occasion.kind) {
+    case "one_off":
+      return err("ONLY_ANNUAL_CAN_BE_PAUSED");
+    case "default_birthday":
+      return pauseDefaultBirthday(occasion, pausedAt);
+    case "annual":
+      return pauseCustomAnnual(occasion, pausedAt);
   }
+}
 
+export type ResumeOccasionError =
+  "NOT_HOST" | "ONLY_ANNUAL_CAN_BE_RESUMED" | "NOT_PAUSED" | "OCCASION_CANCELLED";
+
+function resumeDefaultBirthday(
+  occasion: DefaultBirthdayOccasion,
+  resumedAt: UtcTimestamp,
+): Result<ActiveAnnualOccasion, ResumeOccasionError> {
+  switch (occasion.lifecycle.status) {
+    case "paused":
+      return ok({
+        ...occasion,
+        lifecycle: createActiveOccasionState(),
+        updatedAt: resumedAt,
+      });
+    case "active":
+      return err("NOT_PAUSED");
+  }
+}
+
+function resumeCustomAnnual(
+  occasion: CustomAnnualOccasion,
+  resumedAt: UtcTimestamp,
+): Result<ActiveAnnualOccasion, ResumeOccasionError> {
   switch (occasion.lifecycle.status) {
     case "paused":
       return ok({
@@ -550,22 +681,48 @@ export function resumeOccasion(
   }
 }
 
-export type CancelOccasionError =
-  "NOT_HOST" | "DEFAULT_BIRTHDAY_CANNOT_BE_CANCELLED" | "ALREADY_CANCELLED";
-
-export function cancelOccasion(
+export function resumeOccasion(
   occasion: Occasion,
   actorId: MemberId,
-  cancelledAt: UtcTimestamp,
-): Result<Occasion, CancelOccasionError> {
+  resumedAt: UtcTimestamp,
+): Result<ActiveAnnualOccasion, ResumeOccasionError> {
   if (occasion.hostId !== actorId) {
     return err("NOT_HOST");
   }
 
-  if (isDefaultBirthdayOccasion(occasion)) {
-    return err("DEFAULT_BIRTHDAY_CANNOT_BE_CANCELLED");
+  switch (occasion.kind) {
+    case "one_off":
+      return err("ONLY_ANNUAL_CAN_BE_RESUMED");
+    case "default_birthday":
+      return resumeDefaultBirthday(occasion, resumedAt);
+    case "annual":
+      return resumeCustomAnnual(occasion, resumedAt);
   }
+}
 
+export type CancelOccasionError =
+  "NOT_HOST" | "DEFAULT_BIRTHDAY_CANNOT_BE_CANCELLED" | "ALREADY_CANCELLED";
+
+function cancelOneOff(
+  occasion: OneOffOccasion,
+  cancelledAt: UtcTimestamp,
+): Result<CancelledCustomOccasion, CancelOccasionError> {
+  switch (occasion.lifecycle.status) {
+    case "active":
+      return ok({
+        ...occasion,
+        lifecycle: createCancelledOccasionState(cancelledAt),
+        updatedAt: cancelledAt,
+      });
+    case "cancelled":
+      return err("ALREADY_CANCELLED");
+  }
+}
+
+function cancelCustomAnnual(
+  occasion: CustomAnnualOccasion,
+  cancelledAt: UtcTimestamp,
+): Result<CancelledCustomOccasion, CancelOccasionError> {
   switch (occasion.lifecycle.status) {
     case "active":
     case "paused":
@@ -579,23 +736,42 @@ export function cancelOccasion(
   }
 }
 
+export function cancelOccasion(
+  occasion: Occasion,
+  actorId: MemberId,
+  cancelledAt: UtcTimestamp,
+): Result<CancelledCustomOccasion, CancelOccasionError> {
+  if (occasion.hostId !== actorId) {
+    return err("NOT_HOST");
+  }
+
+  switch (occasion.kind) {
+    case "default_birthday":
+      return err("DEFAULT_BIRTHDAY_CANNOT_BE_CANCELLED");
+    case "one_off":
+      return cancelOneOff(occasion, cancelledAt);
+    case "annual":
+      return cancelCustomAnnual(occasion, cancelledAt);
+  }
+}
+
 export type DeleteOccasionValidationError =
   "NOT_HOST" | "DEFAULT_BIRTHDAY_CANNOT_BE_DELETED" | "OCCASION_HAS_SENT_REMINDERS";
 
 export function validateDeleteOccasion(
   occasion: Occasion,
   actorId: MemberId,
-  hasSentReminders: boolean,
+  hasPendingOrSentReminders: boolean,
 ): Result<OccasionId, DeleteOccasionValidationError> {
   if (occasion.hostId !== actorId) {
     return err("NOT_HOST");
   }
 
-  if (isDefaultBirthdayOccasion(occasion)) {
+  if (occasion.kind === "default_birthday") {
     return err("DEFAULT_BIRTHDAY_CANNOT_BE_DELETED");
   }
 
-  if (hasSentReminders) {
+  if (hasPendingOrSentReminders) {
     return err("OCCASION_HAS_SENT_REMINDERS");
   }
 
